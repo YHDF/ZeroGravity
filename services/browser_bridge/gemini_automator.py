@@ -375,16 +375,18 @@ class GeminiAutomator:
                                     const m = codeEl.className.match(/language-([a-zA-Z0-9_-]+)/);
                                     if (m) lang = m[1].toLowerCase();
                                 }
-                                const codeText = (codeEl ? codeEl.textContent : pre.textContent) || '';
+                                const codeText = ((codeEl ? codeEl.textContent : pre.textContent) || '').replace(/^\r?\n+/, '').replace(/\s+$/, '');
                                 let fence = '```';
                                 while (codeText.includes(fence)) {
                                     fence += '`';
                                 }
-                                const fenceNode = document.createTextNode('\n' + fence + lang + '\n' + codeText.trim() + '\n' + fence + '\n');
-                                pre.parentNode.insertBefore(fenceNode, pre);
+                                const fenceEl = document.createElement('div');
+                                fenceEl.style.whiteSpace = 'pre';
+                                fenceEl.textContent = '\n' + fence + lang + '\n' + codeText + '\n' + fence + '\n';
+                                pre.parentNode.insertBefore(fenceEl, pre);
                                 hiddenEls.push([pre, pre.style.display]);
                                 pre.style.display = 'none';
-                                tempNodes.push(fenceNode);
+                                tempNodes.push(fenceEl);
                             });
                             return (root.innerText || '').trim();
                         } finally {

@@ -188,6 +188,20 @@ def sanitize_project_name(candidate: str) -> Optional[str]:
     return slug or None
 
 
+def extract_explicit_project_header(raw_text: str) -> Optional[str]:
+    """Extracts an explicit `Project: <name>` header from the current turn's raw response."""
+    if not raw_text:
+        return None
+    m_proj = re.search(
+        r"(?:^|\n)\s*(?:###?\s*|\*\*|#\s*)?Project(?:\s+Name|\s+Folder)?\s*:\s*`?([a-zA-Z0-9][a-zA-Z0-9._\-]{1,60})`?",
+        raw_text,
+        re.IGNORECASE,
+    )
+    if m_proj:
+        return sanitize_project_name(m_proj.group(1))
+    return None
+
+
 def resolve_project_name(
     raw_text: str,
     files_to_write: List[Dict[str, str]],
@@ -196,15 +210,15 @@ def resolve_project_name(
 ) -> str:
     """
     Determines the project subfolder name under /workspace/<project-name> from:
-    1. Explicit project name in workspace_context (e.g. Turn 2+ of same conversation)
+    1. Current turn's explicit 'Project: <project-name>' header in Gemini's output
     2. Explicit folder in user_prompt (e.g. 'workspace/my-app' or 'Project: my-app')
-    3. Gemini's 'Project: <project-name>' header
+    3. Explicit project name in workspace_context (e.g. Turn 2+ of same conversation)
     4. Existing non-generic top-level folder shared by all extracted file paths
     5. Project manifest files (package.json name, pom.xml artifactId, settings.gradle, application.yaml)
     6. Fallback slug derived from user_prompt
     """
-    # 1. Explicit project from workspace_context
-    slug = sanitize_project_name(explicit_project or "")
+    # 1. Explicit 'Project: <project-name>' header in current turn output
+    slug = extract_explicit_project_header(raw_text)
     if slug:
         return slug
 
@@ -216,17 +230,10 @@ def resolve_project_name(
             if slug:
                 return slug
 
-    # 3. Gemini's 'Project: <project-name>' header in raw output
-    if raw_text:
-        m_proj = re.search(
-            r"(?:^|\n)\s*(?:###?\s*|\*\*|#\s*)?Project(?:\s+Name|\s+Folder)?\s*:\s*`?([a-zA-Z0-9][a-zA-Z0-9._\-]{1,60})`?",
-            raw_text,
-            re.IGNORECASE,
-        )
-        if m_proj:
-            slug = sanitize_project_name(m_proj.group(1))
-            if slug:
-                return slug
+    # 3. Explicit project from workspace_context
+    slug = sanitize_project_name(explicit_project or "")
+    if slug:
+        return slug
 
     # 4. Check if all extracted files already share a non-generic top-level directory
     top_dirs = set()
@@ -302,7 +309,7 @@ def check_syntax_sanity(filepath: str, content: str) -> tuple[bool, str]:
     elif ext in [".yaml", ".yml"]:
         if yaml:
             try:
-                yaml.safe_load(content)
+                list(yaml.safe_load_all(content))
             except Exception as ye:
                 return False, f"YAML SyntaxError in '{filepath}': {ye}"
     elif ext == ".xml" or basename == "pom.xml":
@@ -388,9 +395,9 @@ def clean_code_preamble(content: str) -> str:
         # Skip header metadata lines like [file-tag: ...] or bare language headers
         if re.match(r'^(?:\[file-tag:|^python$|^javascript$|^typescript$|^java$|^bash$|^html$|^css$|^json$|^yaml$|^xml$|^plaintext$|^ini$|^markdown$)', stripped, re.IGNORECASE):
             continue
-        # Check if line looks like actual code, docstring, config assignment, markup, or valid comment
+        # Check if line looks like actual code, docstring, YAML doc marker, config assignment, markup, or valid comment
         if re.match(
-            r'^(?:#|//|/\*|<!--|"""|\'\'\'|import\s+|from\s+|export\s+|package\s+|@\w+|def\s+|class\s+|async\s+|public\s+|private\s+|protected\s+|const\s+|let\s+|var\s+|function\s+|type\s+|interface\s+|if\s+__name__|print\(|<[a-zA-Z0-9_!\-]+|\{|\[|[a-zA-Z0-9_.\-]+\s*(?:[:=]|[><=!~]=))',
+            r'^(?:#|//|/\*|<!--|"""|\'\'\'|---(?:\s|$)|import\s+|from\s+|export\s+|package\s+|@\w+|def\s+|class\s+|async\s+|public\s+|private\s+|protected\s+|const\s+|let\s+|var\s+|function\s+|type\s+|interface\s+|if\s+__name__|print\(|<[a-zA-Z0-9_!\-]+|\{|\[|[a-zA-Z0-9_.\-]+\s*(?:[:=]|[><=!~]=))',
             stripped
         ):
             start_idx = idx
@@ -399,6 +406,155 @@ def clean_code_preamble(content: str) -> str:
     if found and start_idx > 0:
         return "\n".join(lines[start_idx:]).strip()
     return content.strip()
+
+
+def _leading_spaces(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def fix_yaml_list_indentation(content: str) -> str:
+    """
+    Repairs YAML block sequences whose leading spaces before `- ` were stripped
+    during Gemini Web scraping (e.g. `platodin_support:\\n- java` or `flows:\\n- id: RF001`),
+    re-indenting list items and continuation lines to `key_indent + 2` while preserving
+    block scalars and verifying structural equivalence / validity with `yaml.safe_load_all`.
+    """
+    if not content or not content.strip():
+        return content
+
+    had_trailing_newline = content.endswith("\n")
+    lines = content.splitlines()
+
+    block_scalar_re = re.compile(r":\s*[|>][+-]?\d*\s*(?:#.*)?$")
+    mapping_key_re = re.compile(r"^(\s*)(-\s+)?([^:\n]+):\s*(?:#.*)?$")
+    seq_item_re = re.compile(r"^(\s*)-(?:\s|$)")
+
+    for _ in range(8):
+        changed = False
+        out: List[str] = []
+        i = 0
+        block_scalar_indent: Optional[int] = None
+
+        while i < len(lines):
+            line = lines[i]
+            stripped = line.strip()
+
+            if block_scalar_indent is not None:
+                if stripped and _leading_spaces(line) <= block_scalar_indent:
+                    block_scalar_indent = None
+                else:
+                    out.append(line)
+                    i += 1
+                    continue
+
+            if not stripped or stripped.startswith("#") or stripped in ("---", "..."):
+                out.append(line)
+                i += 1
+                continue
+
+            if block_scalar_re.search(line):
+                block_scalar_indent = _leading_spaces(line)
+                out.append(line)
+                i += 1
+                continue
+
+            m_key = mapping_key_re.match(line)
+            if m_key and not m_key.group(3).lstrip().startswith("-"):
+                key_indent = len(m_key.group(1)) + (len(m_key.group(2)) if m_key.group(2) else 0)
+                j = i + 1
+                while j < len(lines) and not lines[j].strip():
+                    j += 1
+
+                if j < len(lines):
+                    next_line = lines[j]
+                    next_stripped = next_line.strip()
+                    m_seq = seq_item_re.match(next_line)
+                    is_doc_sep = next_stripped.startswith("---") and (
+                        len(next_stripped) == 3 or next_stripped[3].isspace()
+                    )
+                    if m_seq and not is_doc_sep:
+                        list_indent = len(m_seq.group(1))
+                        if list_indent <= key_indent:
+                            target_list_indent = key_indent + 2
+                            item_shift = target_list_indent - list_indent
+
+                            out.append(line)
+                            for blank_idx in range(i + 1, j):
+                                out.append(lines[blank_idx])
+
+                            k = j
+                            pending_blanks: List[str] = []
+                            item_cont_shift: Optional[int] = None
+                            while k < len(lines):
+                                cur = lines[k]
+                                cur_stripped = cur.strip()
+                                if not cur_stripped:
+                                    pending_blanks.append(cur)
+                                    k += 1
+                                    continue
+
+                                cur_indent = _leading_spaces(cur)
+                                cur_is_doc_sep = cur_stripped.startswith("---") and (
+                                    len(cur_stripped) == 3 or cur_stripped[3].isspace()
+                                )
+                                cur_m_seq = seq_item_re.match(cur) if not cur_is_doc_sep else None
+
+                                if cur_m_seq and cur_indent == list_indent:
+                                    out.extend(pending_blanks)
+                                    pending_blanks.clear()
+                                    out.append((" " * target_list_indent) + cur[list_indent:])
+                                    item_cont_shift = None
+                                    k += 1
+                                    continue
+
+                                if cur_indent > key_indent:
+                                    out.extend(pending_blanks)
+                                    pending_blanks.clear()
+                                    if list_indent == key_indent:
+                                        shift = item_shift
+                                    else:
+                                        if item_cont_shift is None:
+                                            item_cont_shift = max(0, (target_list_indent + 2) - cur_indent)
+                                        shift = item_cont_shift
+                                    out.append((" " * shift) + cur if shift > 0 else cur)
+                                    k += 1
+                                    continue
+
+                                break
+
+                            out.extend(pending_blanks)
+                            i = k
+                            changed = True
+                            continue
+
+            out.append(line)
+            i += 1
+
+        lines = out
+        if not changed:
+            break
+
+    candidate = "\n".join(lines) + ("\n" if had_trailing_newline else "")
+    if candidate == content:
+        return content
+
+    if yaml:
+        try:
+            parsed_cand = list(yaml.safe_load_all(candidate))
+        except Exception:
+            return content
+        try:
+            parsed_orig = list(yaml.safe_load_all(content))
+        except Exception:
+            return candidate
+        return candidate if parsed_cand == parsed_orig else content
+
+    return candidate
+
+
+def clean_yaml_content(content: str) -> str:
+    """Deterministic YAML normalization applied before syntax validation and disk write."""
+    return fix_yaml_list_indentation(content)
 
 
 # Matches fenced code blocks of 3+ backticks even when the language tag has trailing commas/metadata (e.g. ```ini,)
@@ -761,29 +917,58 @@ def extract_and_validate_code(
         # Resolve Java package directory hierarchy if needed (e.g. UserController.java -> src/main/java/com/example/demo/...)
         if path.endswith(".java"):
             path = resolve_java_path(path, clean_code)
+        elif raw_ext in (".yaml", ".yml"):
+            clean_code = clean_yaml_content(clean_code)
 
         processed_files.append({"path": path, "content": clean_code})
 
-    # 2b. Automatic project subfolder scoping under /workspace/<project-name> when enabled
+    # 2b. Automatic project subfolder scoping under /workspace/<project-name> when enabled.
+    # Never carry over an inherited sticky folder when a turn already declares root-relative
+    # non-generic subdirectories (e.g. File: mft/config.yml) or omits `Project:` while differing
+    # from the inherited folder.
     ctx = workspace_context or {}
-    auto_project_dir = bool(ctx.get("auto_project_dir", False) or ctx.get("project_name"))
+    explicit_turn_project = extract_explicit_project_header(cleaned_input)
+    auto_project_dir = bool(ctx.get("auto_project_dir", False))
     project_name: Optional[str] = None
-    if auto_project_dir and processed_files:
-        project_name = resolve_project_name(
-            cleaned_input,
-            processed_files,
-            user_prompt=user_prompt,
-            explicit_project=ctx.get("project_name"),
-        )
-        if project_name:
+
+    if processed_files:
+        for file_entry in processed_files:
+            norm_p = file_entry["path"].replace("\\", "/").lstrip("/")
+            if norm_p.startswith("workspace/"):
+                norm_p = norm_p[len("workspace/"):]
+            file_entry["path"] = norm_p
+
+        if auto_project_dir:
+            inherited_project = (
+                sanitize_project_name(str(ctx.get("project_name") or ""))
+                if explicit_turn_project is None
+                else None
+            )
+            file_top_dirs = []
             for file_entry in processed_files:
-                norm_p = file_entry["path"].replace("\\", "/").lstrip("/")
-                if norm_p.startswith("workspace/"):
-                    norm_p = norm_p[len("workspace/"):]
-                if not norm_p.startswith(f"{project_name}/"):
-                    file_entry["path"] = f"{project_name}/{norm_p}"
-                else:
-                    file_entry["path"] = norm_p
+                parts = [p for p in file_entry["path"].split("/") if p]
+                top_dir = parts[0] if len(parts) >= 2 and parts[0].lower() not in GENERIC_TOP_DIRS else None
+                file_top_dirs.append(top_dir)
+
+            all_have_non_generic_top = all(d is not None for d in file_top_dirs)
+            any_differs_from_inherited = bool(
+                inherited_project and any(d is not None and d.lower() != inherited_project for d in file_top_dirs)
+            )
+
+            if explicit_turn_project is None and (any_differs_from_inherited or all_have_non_generic_top):
+                project_name = None
+            else:
+                project_name = resolve_project_name(
+                    cleaned_input,
+                    processed_files,
+                    user_prompt=user_prompt,
+                    explicit_project=ctx.get("project_name"),
+                )
+                if project_name:
+                    for file_entry in processed_files:
+                        norm_p = file_entry["path"]
+                        if not norm_p.startswith(f"{project_name}/"):
+                            file_entry["path"] = f"{project_name}/{norm_p}"
 
     # 3. Path Safety & Bounds Validation
     safe_files = []
@@ -800,7 +985,11 @@ def extract_and_validate_code(
         else:
             syntax_ok, syntax_msg = check_syntax_sanity(path, content)
             if not syntax_ok:
-                validation_notes.append(f"Warning: {syntax_msg}")
+                if os.path.splitext(path)[1].lower() in (".yaml", ".yml"):
+                    is_valid = False
+                    validation_notes.append(syntax_msg)
+                else:
+                    validation_notes.append(f"Warning: {syntax_msg}")
             safe_files.append({"path": path, "content": content})
 
     # 4. Command Safety Validation

@@ -6,7 +6,7 @@ import httpx
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-from browser_extractor import extract_and_validate_code, sanitize_project_name, LOCAL_AI_ENABLED
+from browser_extractor import extract_and_validate_code, sanitize_project_name, validate_file_path, LOCAL_AI_ENABLED
 from mcp_workspace import write_to_file, run_command, clean_workspace, get_workspace_root
 from history_manager import create_turn_record, update_history_index
 
@@ -16,12 +16,10 @@ logging.basicConfig(level=logging.INFO)
 ZEROGRAVITY_BROWSER_URL = os.environ.get("ZEROGRAVITY_BROWSER_URL", "http://gemini-bridge:5000")
 ZEROGRAVITY_EXECUTION_MODE = os.environ.get("ZEROGRAVITY_EXECUTION_MODE", "direct") # 'direct' or 'agy'
 ZEROGRAVITY_CLEAN_ON_NEW_CHAT = os.environ.get("ZEROGRAVITY_CLEAN_ON_NEW_CHAT", "false").lower() == "true"
+ZEROGRAVITY_INJECT_WORKSPACE_FILES = os.environ.get("ZEROGRAVITY_INJECT_WORKSPACE_FILES", "true").lower() == "true"
 # Seconds the bridge may wait for Gemini to finish; the router waits longer to cover queueing (bridge serializes prompts)
 GEMINI_RESPONSE_TIMEOUT = int(os.environ.get("GEMINI_RESPONSE_TIMEOUT", "240"))
 BRIDGE_HTTP_TIMEOUT = float(os.environ.get("BRIDGE_HTTP_TIMEOUT", str(GEMINI_RESPONSE_TIMEOUT * 2 + 60)))
-
-# Tracks the most recently active project folder across multi-turn requests
-_LAST_ACTIVE_PROJECT: Optional[str] = None
 
 app = FastAPI(title="ZeroGravity Router API")
 
@@ -158,20 +156,169 @@ async def healthz():
     }
 
 
+_IGNORED_WORKSPACE_DIRS = {
+    ".git",
+    ".gemini-history",
+    "node_modules",
+    ".venv",
+    "venv",
+    "target",
+    "dist",
+    "build",
+    "__pycache__",
+}
+
+_PROMPT_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_.:/-])"
+    r"((?:/workspace/|\./)?"
+    r"(?:[A-Za-z0-9_.-]+/)*"
+    r"(?:\.[A-Za-z0-9_.-]+|"
+    r"[A-Za-z0-9_.-]+\.(?:ya?ml|py|jsx?|tsx?|json|java|xml|gradle|groovy|md|txt|sh|bash|toml|ini|cfg|conf|properties|sql|html|css|env|example|local)|"
+    r"Dockerfile|Makefile))"
+    r"(?![A-Za-z0-9_.-])"
+)
+
+
+def _safe_read_workspace_file(abs_path: str, real_ws: str, max_chars: int) -> Optional[tuple[str, str]]:
+    """Reads a text file strictly inside real_ws, skipping ignored/binary files."""
+    try:
+        real_target = os.path.realpath(abs_path)
+        if os.path.commonpath([real_ws, real_target]) != real_ws:
+            return None
+        if not os.path.isfile(real_target):
+            return None
+        rel_path = os.path.relpath(real_target, real_ws).replace("\\", "/")
+        parts = set(rel_path.split("/"))
+        if ".git" in parts or ".gemini-history" in parts:
+            return None
+        with open(real_target, "rb") as fb:
+            raw = fb.read(max_chars * 4 + 4096)
+        if b"\x00" in raw[:4096]:
+            return None
+        text = raw.decode("utf-8")
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+
+    if len(text) > max_chars:
+        text = text[:max_chars] + f"\n... [truncated after {max_chars} chars]"
+    return rel_path, text
+
+
+def _find_unique_basename(real_ws: str, basename: str) -> Optional[str]:
+    """Finds basename across workspace only if a single non-ignored file matches."""
+    matches: List[str] = []
+    for dirpath, dirnames, filenames in os.walk(real_ws):
+        dirnames[:] = [d for d in dirnames if d not in _IGNORED_WORKSPACE_DIRS]
+        if basename in filenames:
+            matches.append(os.path.join(dirpath, basename))
+            if len(matches) > 1:
+                return None
+    return matches[0] if len(matches) == 1 else None
+
+
+def collect_workspace_file_context(
+    user_prompt: str,
+    workspace_root: Optional[str] = None,
+    project_name: Optional[str] = None,
+    max_files: int = 6,
+    max_chars_per_file: int = 15000,
+    max_total_chars: int = 40000,
+) -> List[tuple[str, str]]:
+    """
+    Finds existing files on disk referenced in user_prompt so Gemini edits the real
+    file contents rather than relying on stale conversation memory.
+    """
+    if not ZEROGRAVITY_INJECT_WORKSPACE_FILES or not user_prompt:
+        return []
+
+    ws_root = workspace_root or get_workspace_root()
+    if not os.path.isdir(ws_root):
+        return []
+    real_ws = os.path.realpath(ws_root)
+
+    # Strip URLs before scanning so remote paths (e.g. https://host/app.js) aren't matched.
+    scrubbed_prompt = re.sub(r"https?://\S+", " ", user_prompt)
+    candidates: List[str] = []
+    seen_candidates = set()
+    for match in _PROMPT_FILE_RE.finditer(scrubbed_prompt):
+        cand = match.group(1).strip().strip("`'\".,:;()[]")
+        if cand.startswith("/workspace/"):
+            cand = cand[len("/workspace/"):]
+        elif cand.startswith("./"):
+            cand = cand[2:]
+        cand = cand.lstrip("/")
+        if not cand or cand in seen_candidates:
+            continue
+        seen_candidates.add(cand)
+        candidates.append(cand)
+
+    collected: List[tuple[str, str]] = []
+    seen_rel_paths = set()
+    total_chars = 0
+
+    for cand in candidates:
+        if len(collected) >= max_files or total_chars >= max_total_chars:
+            break
+        ok, _ = validate_file_path(cand, workspace_root=real_ws)
+        if not ok:
+            continue
+
+        resolved_abs: Optional[str] = None
+        direct_candidate = os.path.join(real_ws, cand)
+        if os.path.isfile(direct_candidate):
+            resolved_abs = direct_candidate
+        elif project_name:
+            proj_candidate = os.path.join(real_ws, project_name, cand)
+            if os.path.isfile(proj_candidate):
+                resolved_abs = proj_candidate
+
+        if resolved_abs is None and "/" not in cand:
+            resolved_abs = _find_unique_basename(real_ws, cand)
+
+        if not resolved_abs:
+            continue
+
+        read_res = _safe_read_workspace_file(resolved_abs, real_ws, max_chars_per_file)
+        if not read_res:
+            continue
+        rel_path, content = read_res
+        if rel_path in seen_rel_paths:
+            continue
+        if len(content.strip()) > 40 and content.strip() in user_prompt:
+            continue
+        if total_chars + len(content) > max_total_chars and collected:
+            break
+
+        seen_rel_paths.add(rel_path)
+        collected.append((rel_path, content))
+        total_chars += len(content)
+
+    return collected
+
+
+def format_workspace_file_context(files: List[tuple[str, str]]) -> str:
+    """Formats read-only workspace file contents without `File:` + fence markers."""
+    if not files:
+        return ""
+    sections = [
+        "Current Workspace Files on Disk (read-only context — edit these exact contents and preserve unmodified sections):"
+    ]
+    for rel_path, content in files:
+        sections.append(f"--- BEGIN EXISTING FILE: {rel_path} ---\n{content}\n--- END EXISTING FILE: {rel_path} ---")
+    return "\n\n".join(sections)
+
+
 @app.post("/generate", response_model=GenerationResponse)
 @app.post("/route", response_model=GenerationResponse)
 async def route_generation(req: GenerationRequest):
-    global _LAST_ACTIVE_PROJECT
     if not req.prompt:
         raise HTTPException(status_code=400, detail="Prompt is required.")
 
     exec_mode = req.execution_mode or ZEROGRAVITY_EXECUTION_MODE
     ws_ctx = dict(req.workspace_context or {})
-    auto_proj = bool(ws_ctx.get("auto_project_dir", needs_auto_project_dir()) or ws_ctx.get("project_name"))
+    auto_proj = bool(ws_ctx.get("auto_project_dir", needs_auto_project_dir()))
     if auto_proj:
         ws_ctx["auto_project_dir"] = True
-        if not req.new_chat and not ws_ctx.get("project_name") and _LAST_ACTIVE_PROJECT:
-            ws_ctx["project_name"] = _LAST_ACTIVE_PROJECT
 
     # Step 1: Forward prompt to Headless Gemini Browser Bridge with Lead Architect conditioning
     consumer_desc = (
@@ -194,6 +341,13 @@ async def route_generation(req: GenerationRequest):
     else:
         project_instruction = ""
 
+    existing_files_ctx = collect_workspace_file_context(
+        req.prompt,
+        project_name=ws_ctx.get("project_name") if auto_proj else None,
+    )
+    context_block = format_workspace_file_context(existing_files_ctx)
+    prompt_context_section = f"\n\n{context_block}\n" if context_block else "\n"
+
     formatted_prompt = f"""System: You are the Lead Systems Architect in an autonomous code generation pipeline.
 Your output, specifications, and code snippets are directly consumed and executed chunk-by-chunk by {consumer_desc}.
 Therefore, format your instructions and code blocks clearly for the automated executor:
@@ -203,8 +357,7 @@ Therefore, format your instructions and code blocks clearly for the automated ex
    - TypeScript / JavaScript: package.json, tsconfig.json, src/...
    - Python: requirements.txt, src/...
 3. Provide complete, fully implemented, production-ready code without ellipsis or placeholders.
-4. Place any required shell commands inside separate ```bash ... ``` blocks (commands run directly inside the project root directory, so do not `mkdir <project-name>` or `cd <project-name>`).
-
+4. Place any required shell commands inside separate ```bash ... ``` blocks (commands run directly inside the project root directory, so do not `mkdir <project-name>` or `cd <project-name>`).{prompt_context_section}
 User Request: {req.prompt}"""
 
     try:
@@ -249,8 +402,6 @@ User Request: {req.prompt}"""
         turn_record=turn_record,
     )
     resolved_project = extracted_data.get("project_name")
-    if resolved_project:
-        _LAST_ACTIVE_PROJECT = resolved_project
     logger.info(f"Raw output len: {len(raw_output)}. Project: {resolved_project}. Extracted files count: {len(extracted_data.get('files_to_write', []))}")
 
     if not extracted_data.get("valid", False):
@@ -328,17 +479,12 @@ def is_openwebui_internal_task(prompt: str) -> bool:
 
 
 def extract_project_from_history(assistant_msgs: List[Dict[str, Any]]) -> Optional[str]:
-    """Extracts the active project subfolder from previous assistant replies in the same conversation."""
+    """Extracts an explicit project subfolder from previous assistant replies in the same conversation."""
     for msg in reversed(assistant_msgs):
         text = msg.get("content", "") or ""
         m_folder = re.search(r"ZeroGravity Project Folder:\*\*\s*`/workspace/([a-zA-Z0-9._\-]+)`", text)
         if m_folder:
             slug = sanitize_project_name(m_folder.group(1))
-            if slug:
-                return slug
-        m_file = re.search(r"- `/workspace/([a-zA-Z0-9._\-]+)/", text)
-        if m_file:
-            slug = sanitize_project_name(m_file.group(1))
             if slug:
                 return slug
     return None
@@ -392,7 +538,7 @@ async def chat_completions(payload: Dict[str, Any]):
     is_new_chat = len(assistant_msgs) == 0
 
     ws_ctx: Dict[str, Any] = {}
-    if not is_new_chat:
+    if not is_new_chat and needs_auto_project_dir():
         hist_proj = extract_project_from_history(assistant_msgs)
         if hist_proj:
             ws_ctx["project_name"] = hist_proj

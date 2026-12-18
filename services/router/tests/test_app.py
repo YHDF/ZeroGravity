@@ -186,6 +186,65 @@ class TestRouterApi(unittest.TestCase):
         res = self.client.post("/v1/chat/completions", json={"model": "zerogravity", "messages": []})
         self.assertEqual(res.status_code, 400)
 
+    def test_root_relative_turn_does_not_nest_under_prior_project_folder(self):
+        for host_ws in ("./workspace", ""):
+            _FakeAsyncClient.calls = []
+            _FakeAsyncClient.reply = (
+                "Project: caas\n\n"
+                "File: config.yml\n"
+                "```yaml\nservice: caas\n```\n"
+            )
+            with patch.dict(os.environ, {"HOST_WORKSPACE_PATH": host_ws}):
+                res1 = self.client.post(
+                    "/v1/chat/completions",
+                    json={"model": "zerogravity", "messages": [{"role": "user", "content": "Create caas/config.yml"}]},
+                )
+                self.assertEqual(res1.status_code, 200)
+                turn1_reply = res1.json()["choices"][0]["message"]["content"]
+
+                _FakeAsyncClient.reply = (
+                    "File: mft/config.yml\n"
+                    "```yaml\nflows:\n- id: RF001\n```\n"
+                )
+                res2 = self.client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "zerogravity",
+                        "messages": [
+                            {"role": "user", "content": "Create caas/config.yml"},
+                            {"role": "assistant", "content": turn1_reply},
+                            {"role": "user", "content": "Now create mft/config.yml"},
+                        ],
+                    },
+                )
+                self.assertEqual(res2.status_code, 200)
+                mft_path = os.path.join(_TMP_WORKSPACE, "mft", "config.yml")
+                self.assertTrue(os.path.isfile(mft_path))
+                self.assertFalse(os.path.exists(os.path.join(_TMP_WORKSPACE, "caas", "mft", "config.yml")))
+                with open(mft_path, encoding="utf-8") as fh:
+                    self.assertIn("  - id: RF001", fh.read())
+
+    def test_existing_workspace_files_injected_into_prompt(self):
+        mft_dir = os.path.join(_TMP_WORKSPACE, "mft")
+        os.makedirs(mft_dir, exist_ok=True)
+        real_cfg = os.path.join(mft_dir, "inject_test.yml")
+        with open(real_cfg, "w", encoding="utf-8") as fh:
+            fh.write("existing_key: from_disk\n")
+
+        _FakeAsyncClient.reply = "File: mft/inject_test.yml\n```yaml\nexisting_key: updated\n```\n"
+        res = self.client.post(
+            "/generate",
+            json={
+                "prompt": "Update mft/inject_test.yml (ignore mft/missing.yml and ../../etc/passwd)",
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        sent_prompt = _FakeAsyncClient.calls[0]["json"]["prompt"]
+        self.assertIn("--- BEGIN EXISTING FILE: mft/inject_test.yml ---", sent_prompt)
+        self.assertIn("existing_key: from_disk", sent_prompt)
+        self.assertNotIn("mft/missing.yml ---", sent_prompt)
+        self.assertNotIn("/etc/passwd ---", sent_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
