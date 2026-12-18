@@ -6,12 +6,15 @@ from unittest.mock import patch, MagicMock
 # Add src to python path for imports
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
+import yaml
+
 from browser_extractor import (
     clean_web_scraping_artifacts,
     validate_file_path,
     validate_commands,
     extract_and_validate_code,
     check_syntax_sanity,
+    fix_yaml_list_indentation,
 )
 
 
@@ -328,8 +331,11 @@ public class TaskControllerTest {
 """
         res = extract_and_validate_code(raw_gradle)
         self.assertTrue(res.get("valid"))
-        paths = [f["path"] for f in res["files_to_write"]]
+        files_map = {f["path"]: f["content"] for f in res["files_to_write"]}
+        paths = list(files_map.keys())
         self.assertIn("build.gradle", paths)
+        self.assertIn("plugins {", files_map["build.gradle"])
+        self.assertIn("id 'org.springframework.boot' version '3.2.0'", files_map["build.gradle"])
         self.assertIn("src/main/java/com/example/taskmanager/controller/TaskController.java", paths)
         self.assertIn("src/main/java/com/example/taskmanager/repository/TaskRepository.java", paths)
         self.assertIn("src/test/java/com/example/taskmanager/controller/TaskControllerTest.java", paths)
@@ -458,6 +464,320 @@ console.timeEnd('Memoized');
         paths2 = [f["path"] for f in res2["files_to_write"]]
         self.assertIn("src/memoizedFibonacci.js", paths2)
         self.assertIn("src/benchmark.js", paths2)
+
+    def test_fence_comma_and_nested_readme_fences_do_not_invert_blocks(self):
+        raw_response = """Project: cil-legal-phone-purge
+
+```bash
+# Setup environment and dependencies
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+```
+
+File: requirements.txt
+
+```plaintext
+pymongo>=4.6.0
+requests>=2.31.0
+```
+
+File: .env.example
+
+```ini,
+MONGO_URI=mongodb://localhost:27017
+TARGET_PHONE=+33612345678
+```
+
+File: src/init.py
+
+```python
+\"\"\"
+CIL Legal Data Purge (RDD) - Phone Number Erasure Package.
+\"\"\"
+```
+
+File: src/config.py
+
+```python
+import os
+class AppSettings:
+    pass
+```
+
+File: src/reachfive_service.py
+
+```python
+import requests
+class ReachFiveService:
+    pass
+```
+
+File: README.md
+
+```markdown
+# CIL Legal Data Purge (RDD)
+
+## 1. Installation
+
+```bash
+python3 -m venv venv
+pip install -r requirements.txt
+```
+
+2. Execution
+
+```bash
+python -m src.purge_orchestrator --phone "+33612345678" --dry-run
+```
+```
+```bash
+# Verify file tree structure
+ls -la src/
+```
+"""
+        res = extract_and_validate_code(raw_response, workspace_context={"auto_project_dir": True})
+        self.assertTrue(res.get("valid"), res.get("validation_notes"))
+        files = {f["path"]: f["content"] for f in res.get("files_to_write", [])}
+
+        self.assertIn("cil-legal-phone-purge/requirements.txt", files)
+        self.assertIn("cil-legal-phone-purge/.env.example", files)
+        self.assertIn("cil-legal-phone-purge/src/__init__.py", files)
+        self.assertIn("cil-legal-phone-purge/src/config.py", files)
+        self.assertIn("cil-legal-phone-purge/src/reachfive_service.py", files)
+        self.assertIn("cil-legal-phone-purge/README.md", files)
+        self.assertNotIn("cil-legal-phone-purge/module_9.py", files)
+        self.assertNotIn("cil-legal-phone-purge/module_10.py", files)
+
+        self.assertIn("MONGO_URI=mongodb://localhost:27017", files["cil-legal-phone-purge/.env.example"])
+        self.assertIn("CIL Legal Data Purge", files["cil-legal-phone-purge/src/__init__.py"])
+        self.assertIn("class AppSettings:", files["cil-legal-phone-purge/src/config.py"])
+        self.assertIn("class ReachFiveService:", files["cil-legal-phone-purge/src/reachfive_service.py"])
+        self.assertIn("## 1. Installation", files["cil-legal-phone-purge/README.md"])
+        self.assertIn("ls -la src/", res.get("commands_to_run", []))
+
+    def test_root_relative_paths_ignore_sticky_project_folder(self):
+        # Turn 1 wrote into /workspace/caas/...; Turn 2 omits `Project:` and outputs root-relative paths
+        raw_mft = """Here is the MFT configuration:
+
+File: mft/config.yml
+```yaml
+service: mft
+port: 9090
+```
+"""
+        res_mft = extract_and_validate_code(
+            raw_mft,
+            workspace_context={"auto_project_dir": True, "project_name": "caas"},
+            user_prompt="Create mft/config.yml",
+        )
+        self.assertTrue(res_mft.get("valid"), res_mft.get("validation_notes"))
+        paths_mft = [f["path"] for f in res_mft["files_to_write"]]
+        self.assertEqual(paths_mft, ["mft/config.yml"])
+        self.assertNotIn("caas/mft/config.yml", paths_mft)
+        self.assertIsNone(res_mft.get("project_name"))
+
+        # Even File: caas/config.yml must not double-prefix to caas/caas/config.yml
+        raw_caas = """File: caas/config.yml
+```yaml
+service: caas
+```
+"""
+        res_caas = extract_and_validate_code(
+            raw_caas,
+            workspace_context={"auto_project_dir": True, "project_name": "caas"},
+        )
+        self.assertTrue(res_caas.get("valid"))
+        self.assertEqual([f["path"] for f in res_caas["files_to_write"]], ["caas/config.yml"])
+
+        # Explicit `Project: mft` in the current turn overrides any prior `caas`
+        raw_explicit = """Project: mft
+
+File: config.yml
+```yaml
+service: mft
+```
+"""
+        res_explicit = extract_and_validate_code(
+            raw_explicit,
+            workspace_context={"auto_project_dir": True, "project_name": "caas"},
+        )
+        self.assertTrue(res_explicit.get("valid"))
+        self.assertEqual(res_explicit.get("project_name"), "mft")
+        self.assertEqual([f["path"] for f in res_explicit["files_to_write"]], ["mft/config.yml"])
+
+    def test_yaml_list_indentation_repair_and_validation(self):
+        # 1. Top-level scalar list and list of mappings from Gemini Web DOM
+        raw_yaml = """File: mft/config.yml
+```yaml
+platodin_support:
+- java
+- python
+flows:
+- id: RF001
+  name: transfer
+- id: RF002
+  name: sync
+```
+"""
+        res = extract_and_validate_code(raw_yaml)
+        self.assertTrue(res.get("valid"), res.get("validation_notes"))
+        fixed = res["files_to_write"][0]["content"]
+        self.assertEqual(
+            fixed,
+            "platodin_support:\n"
+            "  - java\n"
+            "  - python\n"
+            "flows:\n"
+            "  - id: RF001\n"
+            "    name: transfer\n"
+            "  - id: RF002\n"
+            "    name: sync",
+        )
+        self.assertEqual(
+            yaml.safe_load(fixed),
+            {
+                "platodin_support": ["java", "python"],
+                "flows": [
+                    {"id": "RF001", "name": "transfer"},
+                    {"id": "RF002", "name": "sync"},
+                ],
+            },
+        )
+
+        # 2. Nested lists inside list items
+        nested_in = (
+            "app:\n"
+            "  flows:\n"
+            "  - id: RF001\n"
+            "    tags:\n"
+            "    - a\n"
+            "    - b\n"
+        )
+        nested_out = fix_yaml_list_indentation(nested_in)
+        self.assertEqual(
+            nested_out,
+            "app:\n"
+            "  flows:\n"
+            "    - id: RF001\n"
+            "      tags:\n"
+            "        - a\n"
+            "        - b\n",
+        )
+        self.assertEqual(yaml.safe_load(nested_out), yaml.safe_load(nested_in))
+
+        # 3. Stripped-to-zero lists under an indented key (previously invalid YAML)
+        stripped_scalar = (
+            "app:\n"
+            "  platodin_support:\n"
+            "- java\n"
+            "- python\n"
+            "  enabled: true\n"
+        )
+        fixed_scalar = fix_yaml_list_indentation(stripped_scalar)
+        self.assertEqual(
+            yaml.safe_load(fixed_scalar),
+            {"app": {"platodin_support": ["java", "python"], "enabled": True}},
+        )
+
+        stripped_map = (
+            "mft:\n"
+            "  flows:\n"
+            "- id: RF001\n"
+            "    target: s3\n"
+            "  timeout: 30\n"
+        )
+        fixed_map = fix_yaml_list_indentation(stripped_map)
+        self.assertEqual(
+            yaml.safe_load(fixed_map),
+            {"mft": {"flows": [{"id": "RF001", "target": "s3"}], "timeout": 30}},
+        )
+
+        # 4. Block scalars must not be altered
+        block_scalar = "description: |\n  items:\n  - keep-me\n"
+        self.assertEqual(fix_yaml_list_indentation(block_scalar), block_scalar)
+
+        # 5. Unfixable invalid YAML must fail validation so it isn't written blindly
+        invalid_res = extract_and_validate_code("File: broken.yml\n```yaml\nkey: [unclosed\n```\n")
+        self.assertFalse(invalid_res.get("valid"))
+        self.assertEqual(invalid_res.get("files_to_write"), [])
+        self.assertIn("YAML SyntaxError", invalid_res.get("validation_notes", ""))
+
+    def test_yaml_file_key_inside_code_block_not_treated_as_file_header(self):
+        clean_gitlab_sops = """File: .gitlab-ci.yml
+```yaml
+include:
+  - project: udb/applications/platodin/libraries/gitlab-ci/platodin-pipelines
+    file: pipelines/helm/helm-platodin-app.gitlab-ci.yml
+```
+
+File: .sops.yaml
+```yaml
+creation_rules:
+  # Remplacer <version>
+  - path_regex: ^java/secret\\.yml$
+    azure_keyvault: https://kv-blg-infracelu-weu-shr.vault.azure.net/keys/sops-reachfiveintegration-configurations/<version>
+```
+"""
+        res_clean = extract_and_validate_code(clean_gitlab_sops)
+        self.assertTrue(res_clean.get("valid"), res_clean.get("validation_notes"))
+        files_clean = {f["path"]: f["content"] for f in res_clean["files_to_write"]}
+        self.assertEqual(sorted(files_clean.keys()), [".gitlab-ci.yml", ".sops.yaml"])
+        self.assertNotIn("pipelines/helm/helm-platodin-app.gitlab-ci.yml", files_clean)
+        self.assertEqual(
+            yaml.safe_load(files_clean[".gitlab-ci.yml"]),
+            {
+                "include": [
+                    {
+                        "project": "udb/applications/platodin/libraries/gitlab-ci/platodin-pipelines",
+                        "file": "pipelines/helm/helm-platodin-app.gitlab-ci.yml",
+                    }
+                ]
+            },
+        )
+        self.assertEqual(
+            yaml.safe_load(files_clean[".sops.yaml"])["creation_rules"][0]["path_regex"],
+            "^java/secret\\.yml$",
+        )
+
+        # Also guard against scraped YAML tree-viewer noise appearing before the fenced block
+        dirty_with_tree = """File: .gitlab-ci.yml
+
+YAML
+include
+:
+0
+:
+project
+:
+udb/applications/platodin/libraries/gitlab-ci/platodin-pipelines
+file
+:
+pipelines/helm/helm-platodin-app.gitlab-ci.yml
+```yaml
+include:
+  - project: udb/applications/platodin/libraries/gitlab-ci/platodin-pipelines
+    file: pipelines/helm/helm-platodin-app.gitlab-ci.yml
+```
+
+File: .sops.yaml
+
+YAML
+creation_rules
+:
+```yaml
+creation_rules:
+  - path_regex: ^java/secret\\.yml$
+    azure_keyvault: https://kv-blg-infracelu-weu-shr.vault.azure.net/keys/sops-reachfiveintegration-configurations/<version>
+```
+"""
+        res_dirty = extract_and_validate_code(dirty_with_tree)
+        self.assertTrue(res_dirty.get("valid"), res_dirty.get("validation_notes"))
+        files_dirty = {f["path"]: f["content"] for f in res_dirty["files_to_write"]}
+        self.assertEqual(sorted(files_dirty.keys()), [".gitlab-ci.yml", ".sops.yaml"])
+        self.assertIn("project:", files_dirty[".gitlab-ci.yml"])
+        self.assertIn("creation_rules:", files_dirty[".sops.yaml"])
 
 
 if __name__ == "__main__":

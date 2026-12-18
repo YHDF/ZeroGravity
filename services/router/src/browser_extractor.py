@@ -188,6 +188,20 @@ def sanitize_project_name(candidate: str) -> Optional[str]:
     return slug or None
 
 
+def extract_explicit_project_header(raw_text: str) -> Optional[str]:
+    """Extracts an explicit `Project: <name>` header from the current turn's raw response."""
+    if not raw_text:
+        return None
+    m_proj = re.search(
+        r"^[ \t]*(?:###?[ \t]*|\*\*|#[ \t]*)?Project(?:[ \t]+(?:Name|Folder))?[ \t]*:[ \t]*`?([a-zA-Z0-9][a-zA-Z0-9._\-]{1,60})`?",
+        raw_text,
+        re.IGNORECASE | re.MULTILINE,
+    )
+    if m_proj:
+        return sanitize_project_name(m_proj.group(1))
+    return None
+
+
 def resolve_project_name(
     raw_text: str,
     files_to_write: List[Dict[str, str]],
@@ -196,15 +210,15 @@ def resolve_project_name(
 ) -> str:
     """
     Determines the project subfolder name under /workspace/<project-name> from:
-    1. Explicit project name in workspace_context (e.g. Turn 2+ of same conversation)
+    1. Current turn's explicit 'Project: <project-name>' header in Gemini's output
     2. Explicit folder in user_prompt (e.g. 'workspace/my-app' or 'Project: my-app')
-    3. Gemini's 'Project: <project-name>' header
+    3. Explicit project name in workspace_context (e.g. Turn 2+ of same conversation)
     4. Existing non-generic top-level folder shared by all extracted file paths
     5. Project manifest files (package.json name, pom.xml artifactId, settings.gradle, application.yaml)
     6. Fallback slug derived from user_prompt
     """
-    # 1. Explicit project from workspace_context
-    slug = sanitize_project_name(explicit_project or "")
+    # 1. Explicit 'Project: <project-name>' header in current turn output
+    slug = extract_explicit_project_header(raw_text)
     if slug:
         return slug
 
@@ -216,17 +230,10 @@ def resolve_project_name(
             if slug:
                 return slug
 
-    # 3. Gemini's 'Project: <project-name>' header in raw output
-    if raw_text:
-        m_proj = re.search(
-            r"(?:^|\n)\s*(?:###?\s*|\*\*|#\s*)?Project(?:\s+Name|\s+Folder)?\s*:\s*`?([a-zA-Z0-9][a-zA-Z0-9._\-]{1,60})`?",
-            raw_text,
-            re.IGNORECASE,
-        )
-        if m_proj:
-            slug = sanitize_project_name(m_proj.group(1))
-            if slug:
-                return slug
+    # 3. Explicit project from workspace_context
+    slug = sanitize_project_name(explicit_project or "")
+    if slug:
+        return slug
 
     # 4. Check if all extracted files already share a non-generic top-level directory
     top_dirs = set()
@@ -302,7 +309,7 @@ def check_syntax_sanity(filepath: str, content: str) -> tuple[bool, str]:
     elif ext in [".yaml", ".yml"]:
         if yaml:
             try:
-                yaml.safe_load(content)
+                list(yaml.safe_load_all(content))
             except Exception as ye:
                 return False, f"YAML SyntaxError in '{filepath}': {ye}"
     elif ext == ".xml" or basename == "pom.xml":
@@ -319,34 +326,100 @@ def check_syntax_sanity(filepath: str, content: str) -> tuple[bool, str]:
 
 
 
+def normalize_declared_filepath(raw_path: str) -> str:
+    """
+    Normalizes a declared file path from Gemini output.
+    Restores Python `__init__.py` when Markdown bold formatting stripped
+    double underscores from `File: src/__init__.py` -> `File: src/init.py`.
+    """
+    cleaned = raw_path.strip().strip("`'\"*").replace("\\", "/")
+    cleaned = re.sub(r"/init\.py$", "/__init__.py", cleaned)
+    return cleaned
+
+
+_SUPPORTED_FILENAME_EXTS = {
+    "json", "jsx", "js", "tsx", "ts", "yaml", "yml", "html", "css",
+    "py", "sh", "bash", "md", "markdown", "txt", "toml", "ini", "cfg",
+    "conf", "sql", "java", "xml", "gradle", "groovy", "properties",
+    "env", "example", "local", "dockerfile", "gitignore", "dockerignore",
+}
+
+
+def _is_supported_filename(token: str) -> bool:
+    """Checks whether token looks like a valid relative file path with a supported extension."""
+    cleaned = token.strip().strip("`'\"*,:;()[]")
+    if not cleaned or cleaned.endswith(("/", "\\", ".")) or "//" in cleaned:
+        return False
+    if not re.fullmatch(r"[a-zA-Z0-9_\-./]+", cleaned):
+        return False
+    basename = cleaned.rsplit("/", 1)[-1]
+    if basename.lower() == "dockerfile":
+        return True
+    if "." not in basename:
+        return False
+    ext = basename.rsplit(".", 1)[-1].lower()
+    return ext in _SUPPORTED_FILENAME_EXTS
+
+
+def _extract_supported_filenames(text: str) -> List[str]:
+    """Linearly extracts tokens matching supported file names/paths."""
+    found: List[str] = []
+    for raw_tok in re.findall(r"[a-zA-Z0-9_\-./]+", text or ""):
+        cand = raw_tok.strip(".,:/")
+        if _is_supported_filename(cand):
+            found.append(cand)
+    return found
+
+
 def extract_filename_from_context(preceding_text: str, first_line_of_code: str, lang: str, index: int, user_prompt: str = "") -> Optional[str]:
     """Detects filename from preceding text, first line of code, or prompt."""
-    filename_pattern = r'([a-zA-Z0-9_\-./]+\.(?:json|jsx|js|tsx|ts|yaml|yml|html|css|py|sh|bash|md|txt|toml|sql|java|xml|gradle|properties|env|dockerfile|Dockerfile)(?![a-zA-Z0-9_]))'
-
     # 1. Check first line of code block (e.g. # main.py or // src/utils.ts or # filepath: main.py)
     if first_line_of_code:
-        m = re.search(r'^(?:#|//|/\*|<!--|;\s*)\s*(?:(?:file|filename|path):\s*)?' + filename_pattern, first_line_of_code.strip(), re.IGNORECASE)
-        if m:
-            return m.group(1)
+        stripped_first = first_line_of_code.strip()
+        for prefix in ("#", "//", "/*", "<!--", ";"):
+            if stripped_first.startswith(prefix):
+                body = stripped_first[len(prefix):].strip()
+                body = re.sub(r"^(?:file|filename|path)[ \t]*:[ \t]*", "", body, flags=re.IGNORECASE)
+                first_tok = body.split()[0].rstrip("*/->\"'`") if body.split() else ""
+                if _is_supported_filename(first_tok):
+                    return normalize_declared_filepath(first_tok)
+                break
 
-    # 2. Check preceding markdown context (within ~200 chars before code block)
+    # 2. Check preceding markdown context (within ~300 chars before code block)
     if preceding_text:
-        # Check bold: **main.py** or `main.py` or ### main.py or File: main.py
-        if lang in ("bash", "sh", "shell", "zsh", "console"):
-            patterns = [
-                r'(?:(?:File|file|filename|Path|path):\s*)`?' + filename_pattern + r'`?',
+        is_shell = lang in ("bash", "sh", "shell", "zsh", "console")
+        header_matches = re.findall(
+            r"(?:File|Filename|Path)[ \t]*:[ \t]*`?([^\s`\'\"*<>|]+)`?",
+            preceding_text,
+            re.IGNORECASE,
+        )
+        if header_matches:
+            cand = header_matches[-1]
+            if not is_shell or _is_supported_filename(cand):
+                return normalize_declared_filepath(cand)
+
+        if not is_shell:
+            bold_cands = [
+                f for bold in re.findall(r"\*\*([^*\n]+)\*\*", preceding_text)
+                for f in _extract_supported_filenames(re.sub(r"^file[ \t]*:[ \t]*", "", bold.strip(), flags=re.IGNORECASE))
             ]
-        else:
-            patterns = [
-                r'\*\*(?:(?:File|file):\s*)?' + filename_pattern + r'\*\*',
-                r'`' + filename_pattern + r'`',
-                r'(?:(?:File|file|filename|Path|path):\s*)`?' + filename_pattern + r'`?',
-                r'###?\s+`?' + filename_pattern + r'`?',
+            if bold_cands:
+                return normalize_declared_filepath(bold_cands[-1])
+
+            tick_cands = [
+                t.strip("`") for t in re.findall(r"`([^`\s\n]+)`", preceding_text)
+                if _is_supported_filename(t.strip("`"))
             ]
-        for pat in patterns:
-            matches = re.findall(pat, preceding_text, re.IGNORECASE)
-            if matches:
-                return matches[-1]
+            if tick_cands:
+                return normalize_declared_filepath(tick_cands[-1])
+
+            heading_cands: List[str] = []
+            for hline in preceding_text.splitlines():
+                hs = hline.strip()
+                if hs.startswith("##"):
+                    heading_cands.extend(_extract_supported_filenames(hs.lstrip("#")))
+            if heading_cands:
+                return normalize_declared_filepath(heading_cands[-1])
 
     # Unlabelled shell blocks are command blocks, not source files from user_prompt
     if lang in ("bash", "sh", "shell", "zsh", "console"):
@@ -354,9 +427,9 @@ def extract_filename_from_context(preceding_text: str, first_line_of_code: str, 
 
     # 3. Check user prompt for target filename (e.g. "Create a file main.py")
     if user_prompt:
-        matches = re.findall(filename_pattern, user_prompt, re.IGNORECASE)
+        matches = _extract_supported_filenames(user_prompt)
         if matches and index < len(matches):
-            return matches[index]
+            return normalize_declared_filepath(matches[index])
 
     return None
 
@@ -371,11 +444,11 @@ def clean_code_preamble(content: str) -> str:
         if not stripped:
             continue
         # Skip header metadata lines like [file-tag: ...] or bare language headers
-        if re.match(r'^(?:\[file-tag:|^python$|^javascript$|^typescript$|^java$|^bash$|^html$|^css$|^json$|^yaml$|^xml$)', stripped, re.IGNORECASE):
+        if re.match(r'^(?:\[file-tag:|^python$|^javascript$|^typescript$|^java$|^bash$|^html$|^css$|^json$|^yaml$|^xml$|^plaintext$|^ini$|^markdown$|^groovy$|^gradle$)', stripped, re.IGNORECASE):
             continue
-        # Check if line looks like actual code, markup, or valid comment
+        # Check if line looks like actual code, docstring, YAML doc marker, block header (`plugins {`), assignment, markup, or valid comment
         if re.match(
-            r'^(?:#|//|/\*|<!--|import\s+|from\s+|export\s+|package\s+|@\w+|def\s+|class\s+|public\s+|private\s+|protected\s+|const\s+|let\s+|var\s+|function\s+|type\s+|interface\s+|if\s+__name__|print\(|<[a-zA-Z0-9_\-]+|\{|\{|\[|[a-zA-Z0-9_\-]+:\s+)',
+            r'^(?:#|//|/\*|<!--|"""|\'\'\'|---(?:\s|$)|import\s+|from\s+|export\s+|package\s+|@\w+|def\s+|class\s+|async\s+|public\s+|private\s+|protected\s+|const\s+|let\s+|var\s+|function\s+|type\s+|interface\s+|if\s+__name__|print\(|<[a-zA-Z0-9_!\-]+|\{|\[|[a-zA-Z0-9_.\-]+[ \t]*(?:\{|[:=]|[><=!~]=))',
             stripped
         ):
             start_idx = idx
@@ -386,10 +459,321 @@ def clean_code_preamble(content: str) -> str:
     return content.strip()
 
 
+def _leading_spaces(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _is_yaml_block_scalar(line: str) -> bool:
+    without_comment = re.sub(r"[ \t]+#[^\n]*$", "", line)
+    return bool(re.search(r":[ \t]*[|>][+-]?\d*[ \t]*$", without_comment))
+
+
+def _parse_yaml_mapping_key_indent(line: str) -> Optional[int]:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#") or stripped in ("---", "..."):
+        return None
+    lead = _leading_spaces(line)
+    rest = line[lead:]
+    dash_len = 0
+    if rest.startswith("- "):
+        after_dash = rest[2:].lstrip(" ")
+        dash_len = len(rest) - len(after_dash)
+        rest = after_dash
+    body = re.sub(r"[ \t]+#[^\n]*$", "", rest).rstrip(" \t")
+    if not body.endswith(":") or len(body) < 2:
+        return None
+    key_part = body[:-1]
+    if ":" in key_part or key_part.lstrip().startswith("-"):
+        return None
+    return lead + dash_len
+
+
+def _parse_yaml_seq_indent(line: str) -> Optional[int]:
+    stripped = line.strip()
+    if not stripped or (stripped.startswith("---") and (len(stripped) == 3 or stripped[3].isspace())):
+        return None
+    lead = _leading_spaces(line)
+    rest = line[lead:]
+    if rest == "-" or (len(rest) >= 2 and rest[0] == "-" and rest[1].isspace()):
+        return lead
+    return None
+
+
+def fix_yaml_list_indentation(content: str) -> str:
+    """
+    Repairs YAML block sequences whose leading spaces before `- ` were stripped
+    during Gemini Web scraping (e.g. `platodin_support:\\n- java` or `flows:\\n- id: RF001`),
+    re-indenting list items and continuation lines to `key_indent + 2` while preserving
+    block scalars and verifying structural equivalence / validity with `yaml.safe_load_all`.
+    """
+    if not content or not content.strip():
+        return content
+
+    had_trailing_newline = content.endswith("\n")
+    lines = content.splitlines()
+
+    for _ in range(8):
+        changed = False
+        out: List[str] = []
+        i = 0
+        block_scalar_indent: Optional[int] = None
+
+        while i < len(lines):
+            line = lines[i]
+            stripped = line.strip()
+
+            if block_scalar_indent is not None:
+                if stripped and _leading_spaces(line) <= block_scalar_indent:
+                    block_scalar_indent = None
+                else:
+                    out.append(line)
+                    i += 1
+                    continue
+
+            if not stripped or stripped.startswith("#") or stripped in ("---", "..."):
+                out.append(line)
+                i += 1
+                continue
+
+            if _is_yaml_block_scalar(line):
+                block_scalar_indent = _leading_spaces(line)
+                out.append(line)
+                i += 1
+                continue
+
+            key_indent = _parse_yaml_mapping_key_indent(line)
+            if key_indent is not None:
+                j = i + 1
+                while j < len(lines) and not lines[j].strip():
+                    j += 1
+
+                if j < len(lines):
+                    list_indent = _parse_yaml_seq_indent(lines[j])
+                    if list_indent is not None and list_indent <= key_indent:
+                        target_list_indent = key_indent + 2
+                        item_shift = target_list_indent - list_indent
+
+                        out.append(line)
+                        for blank_idx in range(i + 1, j):
+                            out.append(lines[blank_idx])
+
+                        k = j
+                        pending_blanks: List[str] = []
+                        item_cont_shift: Optional[int] = None
+                        while k < len(lines):
+                            cur = lines[k]
+                            cur_stripped = cur.strip()
+                            if not cur_stripped:
+                                pending_blanks.append(cur)
+                                k += 1
+                                continue
+
+                            cur_indent = _leading_spaces(cur)
+                            cur_seq_indent = _parse_yaml_seq_indent(cur)
+
+                            if cur_seq_indent is not None and cur_seq_indent == list_indent:
+                                out.extend(pending_blanks)
+                                pending_blanks.clear()
+                                out.append((" " * target_list_indent) + cur[list_indent:])
+                                item_cont_shift = None
+                                k += 1
+                                continue
+
+                            if cur_indent > key_indent:
+                                out.extend(pending_blanks)
+                                pending_blanks.clear()
+                                if list_indent == key_indent:
+                                    shift = item_shift
+                                else:
+                                    if item_cont_shift is None:
+                                        item_cont_shift = max(0, (target_list_indent + 2) - cur_indent)
+                                    shift = item_cont_shift
+                                out.append((" " * shift) + cur if shift > 0 else cur)
+                                k += 1
+                                continue
+
+                            break
+
+                        out.extend(pending_blanks)
+                        i = k
+                        changed = True
+                        continue
+
+            out.append(line)
+            i += 1
+
+        lines = out
+        if not changed:
+            break
+
+    candidate = "\n".join(lines) + ("\n" if had_trailing_newline else "")
+    if candidate == content:
+        return content
+
+    if yaml:
+        try:
+            parsed_cand = list(yaml.safe_load_all(candidate))
+        except Exception:
+            return content
+        try:
+            parsed_orig = list(yaml.safe_load_all(content))
+        except Exception:
+            return candidate
+        return candidate if parsed_cand == parsed_orig else content
+
+    return candidate
+
+
+def clean_yaml_content(content: str) -> str:
+    """Deterministic YAML normalization applied before syntax validation and disk write."""
+    return fix_yaml_list_indentation(content)
+
+
+# Matches fenced code blocks of 3+ backticks; info string is split linearly in _split_fence_info.
+FENCE_BLOCK_RE = re.compile(
+    r"(`{3,})([^\n]*)\n(.*?)\1",
+    re.DOTALL,
+)
+
+
+def _split_fence_info(info: str) -> tuple[str, str]:
+    raw = (info or "").strip()
+    if not raw:
+        return "", ""
+    m = re.match(r"^([a-zA-Z0-9_+#.\-]+)([ \t,;:]+(.*))?$", raw)
+    if m:
+        return m.group(1).lower(), (m.group(3) or "").strip()
+    return "", raw
+
+
+KNOWN_LANG_HEADERS = {
+    "python", "py", "javascript", "js", "typescript", "ts", "jsx", "tsx",
+    "java", "html", "css", "json", "bash", "sh", "shell", "sql",
+    "plaintext", "text", "yaml", "yml", "xml", "properties", "gradle", "groovy",
+    "markdown", "md", "ini", "toml", "dotenv", "env",
+}
+
+
+def _extract_shell_commands(cmd_block: str, commands: List[str]) -> None:
+    """Appends non-comment lines from a shell block to `commands`."""
+    for line in cmd_block.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and not stripped.startswith("//"):
+            commands.append(stripped)
+
+
+_FILE_HEADER_LINE_RE = re.compile(
+    r"^[ \t]*(?:###?[ \t]*|\*\*|#[ \t]*)?(?:File|Filename|Path)[ \t]*:[ \t]*`?([a-zA-Z0-9_.\-/\\]+)`?(?:\*\*)?[ \t]*$",
+    re.IGNORECASE,
+)
+
+
+def _fence_backtick_len(stripped_line: str) -> tuple[int, str]:
+    """If stripped_line opens/closes a backtick fence (3+), returns (backtick_count, info_string)."""
+    if not stripped_line.startswith("```"):
+        return 0, ""
+    count = 0
+    for ch in stripped_line:
+        if ch == "`":
+            count += 1
+        else:
+            break
+    if count < 3:
+        return 0, ""
+    return count, stripped_line[count:].strip()
+
+
+def _find_valid_file_headers(text: str) -> List[tuple[str, int, int]]:
+    """
+    Finds top-level `File: <path>` section headers followed by a fenced code block
+    or known language label line using linear line-by-line scanning.
+    Lines inside fenced code blocks are ignored so YAML/config keys like `file: ...`
+    never masquerade as file section headers.
+    """
+    lines = text.splitlines(keepends=True)
+    offsets: List[int] = []
+    pos = 0
+    for ln in lines:
+        offsets.append(pos)
+        pos += len(ln)
+
+    valid_headers: List[tuple[str, int, int]] = []
+    in_fence_len = 0
+    for idx, raw_ln in enumerate(lines):
+        line_no_nl = raw_ln.rstrip("\r\n")
+        stripped_ln = line_no_nl.strip()
+        bt_len, info = _fence_backtick_len(stripped_ln)
+
+        if in_fence_len > 0:
+            if bt_len >= in_fence_len and info == "":
+                in_fence_len = 0
+            continue
+
+        if bt_len >= 3:
+            # Enter fence only if a matching closing fence exists later in the text
+            has_close = any(
+                (c_len >= bt_len and c_info == "")
+                for c_len, c_info in (_fence_backtick_len(ln.strip()) for ln in lines[idx + 1:])
+            )
+            if has_close:
+                in_fence_len = bt_len
+                continue
+
+        m = _FILE_HEADER_LINE_RE.match(line_no_nl)
+        if not m:
+            continue
+        next_non_blank = ""
+        for k in range(idx + 1, len(lines)):
+            cand = lines[k].strip()
+            if cand:
+                next_non_blank = cand
+                break
+        if not next_non_blank:
+            continue
+        first_token = re.split(r"[\s,;:]+", next_non_blank)[0].lower()
+        if next_non_blank.startswith("```") or first_token in KNOWN_LANG_HEADERS:
+            valid_headers.append((m.group(1), offsets[idx], offsets[idx] + len(line_no_nl)))
+    return valid_headers
+
+
+def _peel_trailing_bash_block(chunk: str) -> tuple[str, Optional[str]]:
+    """Extracts a trailing fenced bash/sh block positioned after a README's closing fence."""
+    lines = chunk.splitlines()
+    end_idx = len(lines) - 1
+    while end_idx >= 0 and not lines[end_idx].strip():
+        end_idx -= 1
+    if end_idx < 2:
+        return chunk, None
+
+    close_tok = lines[end_idx].strip()
+    if len(close_tok) < 3 or set(close_tok) != {"`"}:
+        return chunk, None
+
+    open_idx = end_idx - 1
+    while open_idx >= 0:
+        cand = lines[open_idx].strip()
+        if cand.startswith(close_tok):
+            lang = cand[len(close_tok):].strip().lower()
+            if lang not in ("bash", "sh", "shell"):
+                return chunk, None
+            prev_idx = open_idx - 1
+            while prev_idx >= 0 and not lines[prev_idx].strip():
+                prev_idx -= 1
+            if prev_idx >= 0 and lines[prev_idx].strip().startswith("```"):
+                readme_part = "\n".join(lines[:open_idx]).strip()
+                bash_part = "\n".join(lines[open_idx + 1:end_idx]).strip()
+                return readme_part, bash_part
+            return chunk, None
+        open_idx -= 1
+    return chunk, None
+
+
 def extract_code_blocks(text: str, user_prompt: str = "") -> Dict[str, Any]:
     """
     Direct, deterministic parser that extracts all code blocks and shell commands
     reliably without depending on external LLMs.
+    Isolates each `File: <path>` section first when present so a malformed or nested
+    fence in one file can never shift or corrupt subsequent files.
     """
     files = []
     commands = []
@@ -405,18 +789,111 @@ def extract_code_blocks(text: str, user_prompt: str = "") -> Dict[str, Any]:
         "yaml": ".yaml", "yml": ".yml",
         "xml": ".xml", "properties": ".properties", "gradle": ".gradle", "groovy": ".gradle",
         "markdown": ".md", "md": ".md",
-        "text": ".txt", "txt": ".txt",
+        "text": ".txt", "txt": ".txt", "plaintext": ".txt",
+        "ini": ".ini", "toml": ".toml",
         "sql": ".sql",
     }
 
-    # Find all code blocks with their preceding context
-    pattern = re.compile(r"```(?:([a-zA-Z0-9_\-]+))?(?:[ \t]+([^\n]+))?\n(.*?)```", re.DOTALL)
+    direct_body_exts = (".txt", ".env", ".example", ".ini", ".cfg", ".conf", ".properties", ".gradle", ".groovy")
 
+    # Strategy 1: Section-isolated extraction when `File: <path>` headers are present
+    file_headers = _find_valid_file_headers(text)
+    if file_headers:
+        # 1a. Extract any setup shell blocks appearing before the first `File:` header
+        preamble_text = text[:file_headers[0][1]]
+        for m in FENCE_BLOCK_RE.finditer(preamble_text):
+            lang, _ = _split_fence_info(m.group(2))
+            body = m.group(3).strip()
+            if lang in ("bash", "sh", "shell", "zsh", "console") or any(
+                kw in body for kw in ("pip install", "npm install", "python3 -m venv")
+            ):
+                _extract_shell_commands(body, commands)
+
+        # 1b. Parse each `File: <path>` section in complete isolation
+        for i, (raw_fpath, _sec_hdr_start, sec_start) in enumerate(file_headers):
+            fpath = normalize_declared_filepath(raw_fpath)
+            sec_end = file_headers[i + 1][1] if (i + 1 < len(file_headers)) else len(text)
+            chunk = text[sec_start:sec_end].strip()
+
+            is_last_section = (i + 1 == len(file_headers))
+            is_markdown_file = fpath.lower().endswith((".md", ".markdown"))
+
+            if is_markdown_file:
+                if is_last_section:
+                    chunk, trailing_bash = _peel_trailing_bash_block(chunk)
+                    if trailing_bash:
+                        _extract_shell_commands(trailing_bash, commands)
+
+                # Strip outer ```markdown / ```md fence wrapping the README content
+                chunk = re.sub(r"^`{3,}[^\n]*\n", "", chunk)
+                chunk = re.sub(r"\n`{3,}[ \t]*$", "", chunk)
+                if chunk.strip():
+                    files.append({"path": fpath, "content": chunk.strip()})
+                continue
+
+            # Non-markdown file section: extract first fenced code block if present
+            fenced_matches = list(FENCE_BLOCK_RE.finditer(chunk))
+            if fenced_matches:
+                primary = fenced_matches[0]
+                primary_lang, _ = _split_fence_info(primary.group(2))
+                primary_body = primary.group(3).strip()
+                clean_body = (
+                    primary_body
+                    if fpath.lower().endswith(direct_body_exts)
+                    else clean_code_preamble(primary_body)
+                )
+                if clean_body:
+                    if fpath.endswith(".sh") or primary_lang in ("bash", "sh", "shell"):
+                        _extract_shell_commands(clean_body, commands)
+                        if fpath != "run.sh":
+                            files.append({"path": fpath, "content": clean_body})
+                    else:
+                        files.append({"path": fpath, "content": clean_body})
+
+                # Any subsequent fenced bash/sh block in this section (e.g. after the last file)
+                for extra_m in fenced_matches[1:]:
+                    extra_lang, _ = _split_fence_info(extra_m.group(2))
+                    extra_body = extra_m.group(3).strip()
+                    if extra_lang in ("bash", "sh", "shell", "zsh", "console") or any(
+                        kw in extra_body for kw in ("npm install", "pip install", "mvn ", "gradle ", "pytest")
+                    ):
+                        _extract_shell_commands(extra_body, commands)
+            else:
+                # Unfenced section (or unclosed fence): strip trailing `Bash\n<cmds>` and leading language line
+                chunk_lines = chunk.splitlines()
+                for idx_ln, raw_ln in enumerate(chunk_lines):
+                    if raw_ln.strip().lower() in ("bash", "shell", "terminal"):
+                        _extract_shell_commands("\n".join(chunk_lines[idx_ln + 1:]), commands)
+                        chunk = "\n".join(chunk_lines[:idx_ln]).strip()
+                        break
+
+                chunk = re.sub(r"^`{3,}[^\n]*\n", "", chunk)
+                chunk = re.sub(r"\n`{3,}[ \t]*$", "", chunk)
+                lines = chunk.splitlines()
+                if lines and lines[0].strip().lower() in KNOWN_LANG_HEADERS:
+                    chunk = "\n".join(lines[1:]).strip()
+
+                clean_body = (
+                    chunk.strip()
+                    if fpath.lower().endswith(direct_body_exts)
+                    else clean_code_preamble(chunk)
+                )
+                if clean_body:
+                    files.append({"path": fpath, "content": clean_body})
+
+        return {
+            "explanation": f"Extracted {len(files)} code file(s) and {len(commands)} command(s).",
+            "files_to_write": files,
+            "commands_to_run": commands,
+            "valid": True,
+            "validation_notes": "Deterministic extraction successful.",
+        }
+
+    # Strategy 2: Fenced code block scan when no `File: <path>` section headers exist
     pos = 0
-    idx = 0
-    for match in pattern.finditer(text):
-        lang = (match.group(1) or "").strip().lower()
-        fence_extra = (match.group(2) or "").strip()
+    file_idx = 0
+    for match in FENCE_BLOCK_RE.finditer(text):
+        lang, fence_extra = _split_fence_info(match.group(2))
         content = match.group(3)
 
         preceding_chunk = text[pos:match.start()]
@@ -434,102 +911,58 @@ def extract_code_blocks(text: str, user_prompt: str = "") -> Dict[str, Any]:
         filename = None
         # Check fence extra (e.g. ```python # main.py or ```python file:src/app.py or ../../etc/passwd)
         if fence_extra:
-            m = re.search(r'(?:#|//|file:)?\s*([a-zA-Z0-9_\-./]+)', fence_extra, re.IGNORECASE)
+            m = re.search(r'(?:#|//|file:)?[ \t]*([a-zA-Z0-9_\-./]+)', fence_extra, re.IGNORECASE)
             if m and m.group(1).strip():
                 candidate = m.group(1).strip()
                 if candidate not in ["python", "bash", "sh", "javascript", "js", "typescript", "ts", "java"]:
-                    filename = candidate
+                    filename = normalize_declared_filepath(candidate)
 
         if not filename:
-            filename = extract_filename_from_context(preceding_chunk[-300:], first_line, lang, idx, user_prompt)
+            filename = extract_filename_from_context(preceding_chunk[-300:], first_line, lang, file_idx, user_prompt)
 
-        # Infer default filename if still undetected
+        is_shell_block = (
+            (filename and filename.endswith(".sh"))
+            or lang in ["bash", "sh", "shell", "zsh", "console"]
+            or (not filename and any(cmd_kw in clean_content for cmd_kw in ["npm install", "pip install"]))
+        )
+
+        # Infer default filename if still undetected and not a pure command block
         default_ext = ext_map.get(lang, ".py")
-        if not filename:
+        if not filename and not is_shell_block:
             if default_ext == ".py":
-                filename = "main.py" if idx == 0 else f"module_{idx+1}.py"
+                filename = "main.py" if file_idx == 0 else f"module_{file_idx+1}.py"
             elif default_ext in [".ts", ".tsx"]:
-                filename = "src/index.ts" if idx == 0 else f"src/module_{idx+1}.ts"
+                filename = "src/index.ts" if file_idx == 0 else f"src/module_{file_idx+1}.ts"
             elif default_ext in [".js", ".jsx"]:
-                filename = "src/index.js" if idx == 0 else f"src/module_{idx+1}.js"
+                filename = "src/index.js" if file_idx == 0 else f"src/module_{file_idx+1}.js"
             elif default_ext == ".java":
                 cm = re.search(r'public\s+(?:class|interface|record|enum)\s+([a-zA-Z0-9_]+)', clean_content)
                 if cm:
                     filename = f"{cm.group(1)}.java"
                 else:
-                    filename = f"Class_{idx+1}.java"
+                    filename = f"Class_{file_idx+1}.java"
             elif default_ext in [".yaml", ".yml"]:
                 filename = "application.yaml" if any(k in text.lower() for k in ["spring", "server:"]) else "config.yaml"
             elif default_ext == ".json":
-                filename = "package.json" if "dependencies" in clean_content else f"data_{idx+1}.json"
+                filename = "package.json" if "dependencies" in clean_content else f"data_{file_idx+1}.json"
             elif default_ext == ".gradle":
                 filename = "build.gradle"
             elif default_ext == ".xml":
-                filename = "pom.xml" if "modelVersion" in clean_content else f"config_{idx+1}.xml"
+                filename = "pom.xml" if "modelVersion" in clean_content else f"config_{file_idx+1}.xml"
             elif default_ext == ".html":
                 filename = "index.html"
             elif default_ext == ".css":
                 filename = "styles.css"
-            elif default_ext == ".sh":
-                filename = "run.sh"
             else:
-                filename = f"file_{idx+1}{default_ext}"
+                filename = f"file_{file_idx+1}{default_ext}"
 
-        # Separate shell scripts / installation commands from regular files
-        if filename.endswith(".sh") or lang in ["bash", "sh"] or any(cmd_kw in clean_content for cmd_kw in ["npm install", "pip install"]):
-            for line in clean_content.splitlines():
-                stripped = line.strip()
-                if stripped and not stripped.startswith("#") and not stripped.startswith("//"):
-                    commands.append(stripped)
-            # If it's an explicit shell script file, also write the file
+        if is_shell_block:
+            _extract_shell_commands(clean_content, commands)
             if filename and filename != "run.sh" and filename.endswith((".sh", ".bash")):
                 files.append({"path": filename, "content": clean_content})
         else:
             files.append({"path": filename, "content": clean_content})
-
-        idx += 1
-
-    # If no markdown fenced code blocks were found, check for "File: <path>" headers
-    if not files:
-        file_header_pattern = re.compile(
-            r'(?:^|\n)(?:###\s*|\*\*|#\s*)?File:\s*`?([a-zA-Z0-9_\-./]+)`?',
-            re.IGNORECASE
-        )
-        file_matches = list(file_header_pattern.finditer(text))
-        if file_matches:
-            for i, f_match in enumerate(file_matches):
-                fpath = f_match.group(1).strip()
-                content_start = f_match.end()
-                if i + 1 < len(file_matches):
-                    content_end = file_matches[i + 1].start()
-                else:
-                    content_end = len(text)
-
-                chunk = text[content_start:content_end].strip()
-
-                # Check if the chunk contains a command section like "Bash\n<command>"
-                cmd_match = re.search(r'\n(?:Bash|Shell|Terminal)\s*\n(.*)$', chunk, re.IGNORECASE | re.DOTALL)
-                if cmd_match:
-                    cmd_text = cmd_match.group(1).strip()
-                    for cline in cmd_text.splitlines():
-                        cl = cline.strip()
-                        if cl and not cl.startswith("#") and not cl.startswith("//"):
-                            commands.append(cl)
-                    chunk = chunk[:cmd_match.start()].strip()
-
-                # Remove leading language name line if present (e.g. "Plaintext\n", "Python\n")
-                known_langs = {
-                    "python", "py", "javascript", "js", "typescript", "ts", "jsx", "tsx",
-                    "java", "html", "css", "json", "bash", "sh", "shell", "sql",
-                    "plaintext", "text", "yaml", "yml", "xml", "properties", "gradle", "markdown", "md"
-                }
-                lines = chunk.splitlines()
-                if lines and lines[0].strip().lower() in known_langs:
-                    chunk = "\n".join(lines[1:]).strip()
-
-                clean_content = clean_code_preamble(chunk)
-                if clean_content:
-                    files.append({"path": fpath, "content": clean_content})
+            file_idx += 1
 
     # Fallback: only if text has real code statements (not conversational prose or system prompts)
     if not files:
@@ -538,9 +971,12 @@ def extract_code_blocks(text: str, user_prompt: str = "") -> Dict[str, Any]:
         if len(code_lines) >= 2 and not any(kw in text for kw in ["### Task:", "### Guidelines:", "About Gemini", "Sign in"]):
             target_name = "main.py"
             if user_prompt:
-                m = re.search(r'([a-zA-Z0-9_\-./]+\.(?:py|js|ts|html|css|json|sh))', user_prompt, re.IGNORECASE)
-                if m:
-                    target_name = m.group(1)
+                prompt_cands = [
+                    c for c in _extract_supported_filenames(user_prompt)
+                    if c.lower().endswith((".py", ".js", ".ts", ".html", ".css", ".json", ".sh"))
+                ]
+                if prompt_cands:
+                    target_name = prompt_cands[0]
             files.append({"path": target_name, "content": clean_code_preamble(text)})
 
     return {
@@ -647,29 +1083,58 @@ def extract_and_validate_code(
         # Resolve Java package directory hierarchy if needed (e.g. UserController.java -> src/main/java/com/example/demo/...)
         if path.endswith(".java"):
             path = resolve_java_path(path, clean_code)
+        elif raw_ext in (".yaml", ".yml"):
+            clean_code = clean_yaml_content(clean_code)
 
         processed_files.append({"path": path, "content": clean_code})
 
-    # 2b. Automatic project subfolder scoping under /workspace/<project-name> when enabled
+    # 2b. Automatic project subfolder scoping under /workspace/<project-name> when enabled.
+    # Never carry over an inherited sticky folder when a turn already declares root-relative
+    # non-generic subdirectories (e.g. File: mft/config.yml) or omits `Project:` while differing
+    # from the inherited folder.
     ctx = workspace_context or {}
-    auto_project_dir = bool(ctx.get("auto_project_dir", False) or ctx.get("project_name"))
+    explicit_turn_project = extract_explicit_project_header(cleaned_input)
+    auto_project_dir = bool(ctx.get("auto_project_dir", False))
     project_name: Optional[str] = None
-    if auto_project_dir and processed_files:
-        project_name = resolve_project_name(
-            cleaned_input,
-            processed_files,
-            user_prompt=user_prompt,
-            explicit_project=ctx.get("project_name"),
-        )
-        if project_name:
+
+    if processed_files:
+        for file_entry in processed_files:
+            norm_p = file_entry["path"].replace("\\", "/").lstrip("/")
+            if norm_p.startswith("workspace/"):
+                norm_p = norm_p[len("workspace/"):]
+            file_entry["path"] = norm_p
+
+        if auto_project_dir:
+            inherited_project = (
+                sanitize_project_name(str(ctx.get("project_name") or ""))
+                if explicit_turn_project is None
+                else None
+            )
+            file_top_dirs = []
             for file_entry in processed_files:
-                norm_p = file_entry["path"].replace("\\", "/").lstrip("/")
-                if norm_p.startswith("workspace/"):
-                    norm_p = norm_p[len("workspace/"):]
-                if not norm_p.startswith(f"{project_name}/"):
-                    file_entry["path"] = f"{project_name}/{norm_p}"
-                else:
-                    file_entry["path"] = norm_p
+                parts = [p for p in file_entry["path"].split("/") if p]
+                top_dir = parts[0] if len(parts) >= 2 and parts[0].lower() not in GENERIC_TOP_DIRS else None
+                file_top_dirs.append(top_dir)
+
+            all_have_non_generic_top = all(d is not None for d in file_top_dirs)
+            any_differs_from_inherited = bool(
+                inherited_project and any(d is not None and d.lower() != inherited_project for d in file_top_dirs)
+            )
+
+            if explicit_turn_project is None and (any_differs_from_inherited or all_have_non_generic_top):
+                project_name = None
+            else:
+                project_name = resolve_project_name(
+                    cleaned_input,
+                    processed_files,
+                    user_prompt=user_prompt,
+                    explicit_project=ctx.get("project_name"),
+                )
+                if project_name:
+                    for file_entry in processed_files:
+                        norm_p = file_entry["path"]
+                        if not norm_p.startswith(f"{project_name}/"):
+                            file_entry["path"] = f"{project_name}/{norm_p}"
 
     # 3. Path Safety & Bounds Validation
     safe_files = []
@@ -686,7 +1151,11 @@ def extract_and_validate_code(
         else:
             syntax_ok, syntax_msg = check_syntax_sanity(path, content)
             if not syntax_ok:
-                validation_notes.append(f"Warning: {syntax_msg}")
+                if os.path.splitext(path)[1].lower() in (".yaml", ".yml"):
+                    is_valid = False
+                    validation_notes.append(syntax_msg)
+                else:
+                    validation_notes.append(f"Warning: {syntax_msg}")
             safe_files.append({"path": path, "content": content})
 
     # 4. Command Safety Validation
