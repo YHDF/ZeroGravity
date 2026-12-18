@@ -245,6 +245,75 @@ class TestRouterApi(unittest.TestCase):
         self.assertNotIn("mft/missing.yml ---", sent_prompt)
         self.assertNotIn("/etc/passwd ---", sent_prompt)
 
+    def test_workspace_tree_injected_compactly_and_bounded(self):
+        tree_ws = tempfile.mkdtemp(prefix="zg-tree-test-")
+        for rel, body in [
+            ("caas/config.yml", "service: caas\n"),
+            ("mft/config.yml", "service: mft\n"),
+            (".gitkeep", ""),
+            (".gemini-history/ignore.md", "ignored\n"),
+        ]:
+            target = os.path.join(tree_ws, rel)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write(body)
+        many_dir = os.path.join(tree_ws, "zzz_many")
+        os.makedirs(many_dir, exist_ok=True)
+        for idx in range(30):
+            with open(os.path.join(many_dir, f"file_{idx:02d}.py"), "w", encoding="utf-8") as fh:
+                fh.write("x = 1\n")
+
+        tree = router_app.collect_workspace_tree(
+            "Update mft config",
+            workspace_root=tree_ws,
+            max_files=8,
+            max_chars=300,
+        )
+        self.assertLessEqual(len(tree), 300)
+        self.assertIn("mft/: config.yml", tree)
+        self.assertIn("more files)", tree)
+        self.assertNotIn(".gitkeep", tree)
+        self.assertNotIn("ignore.md", tree)
+
+        # Prioritizes mentioned directory (`mft/`) before unmentioned dirs
+        self.assertLess(tree.index("mft/:"), tree.index("caas/:") if "caas/:" in tree else len(tree))
+
+        # Full /generate call injects the live tree
+        _FakeAsyncClient.reply = "File: mft/inject_test.yml\n```yaml\nexisting_key: ok\n```\n"
+        res = self.client.post("/generate", json={"prompt": "Check mft/inject_test.yml"})
+        self.assertEqual(res.status_code, 200)
+        sent_prompt = _FakeAsyncClient.calls[0]["json"]["prompt"]
+        self.assertIn("Current Workspace Tree (live on disk", sent_prompt)
+        self.assertIn("mft/:", sent_prompt)
+
+    def test_moved_file_fallback_resolves_new_location(self):
+        new_dir = os.path.join(_TMP_WORKSPACE, "new_dir")
+        os.makedirs(new_dir, exist_ok=True)
+        with open(os.path.join(new_dir, "unique_moved.py"), "w", encoding="utf-8") as fh:
+            fh.write("def moved_fn():\n    return 'on_disk'\n")
+
+        for sub in ("dir_a", "dir_b"):
+            d = os.path.join(_TMP_WORKSPACE, sub)
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "dup.yml"), "w", encoding="utf-8") as fh:
+                fh.write(f"from: {sub}\n")
+
+        _FakeAsyncClient.reply = "File: new_dir/unique_moved.py\n```python\ndef moved_fn():\n    return 'updated'\n```\n"
+        res = self.client.post(
+            "/generate",
+            json={"prompt": "Update old_dir/unique_moved.py and check old_dir/dup.yml"},
+        )
+        self.assertEqual(res.status_code, 200)
+        sent_prompt = _FakeAsyncClient.calls[0]["json"]["prompt"]
+        self.assertIn(
+            "--- BEGIN EXISTING FILE: new_dir/unique_moved.py (moved from old_dir/unique_moved.py) ---",
+            sent_prompt,
+        )
+        self.assertIn("def moved_fn():", sent_prompt)
+        self.assertNotIn("dup.yml ---", sent_prompt)
+        self.assertIn("dir_a/: dup.yml", sent_prompt)
+        self.assertIn("dir_b/: dup.yml", sent_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

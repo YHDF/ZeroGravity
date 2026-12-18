@@ -17,6 +17,12 @@ ZEROGRAVITY_BROWSER_URL = os.environ.get("ZEROGRAVITY_BROWSER_URL", "http://gemi
 ZEROGRAVITY_EXECUTION_MODE = os.environ.get("ZEROGRAVITY_EXECUTION_MODE", "direct") # 'direct' or 'agy'
 ZEROGRAVITY_CLEAN_ON_NEW_CHAT = os.environ.get("ZEROGRAVITY_CLEAN_ON_NEW_CHAT", "false").lower() == "true"
 ZEROGRAVITY_INJECT_WORKSPACE_FILES = os.environ.get("ZEROGRAVITY_INJECT_WORKSPACE_FILES", "true").lower() == "true"
+ZEROGRAVITY_INJECT_WORKSPACE_TREE = os.environ.get("ZEROGRAVITY_INJECT_WORKSPACE_TREE", "true").lower() == "true"
+ZEROGRAVITY_MAX_TREE_FILES = int(os.environ.get("ZEROGRAVITY_MAX_TREE_FILES", "80"))
+ZEROGRAVITY_MAX_TREE_CHARS = int(os.environ.get("ZEROGRAVITY_MAX_TREE_CHARS", "2500"))
+ZEROGRAVITY_MAX_CONTEXT_FILES = int(os.environ.get("ZEROGRAVITY_MAX_CONTEXT_FILES", "4"))
+ZEROGRAVITY_MAX_CHARS_PER_FILE = int(os.environ.get("ZEROGRAVITY_MAX_CHARS_PER_FILE", "6000"))
+ZEROGRAVITY_MAX_CONTEXT_CHARS = int(os.environ.get("ZEROGRAVITY_MAX_CONTEXT_CHARS", "14000"))
 # Seconds the bridge may wait for Gemini to finish; the router waits longer to cover queueing (bridge serializes prompts)
 GEMINI_RESPONSE_TIMEOUT = int(os.environ.get("GEMINI_RESPONSE_TIMEOUT", "240"))
 BRIDGE_HTTP_TIMEOUT = float(os.environ.get("BRIDGE_HTTP_TIMEOUT", str(GEMINI_RESPONSE_TIMEOUT * 2 + 60)))
@@ -166,7 +172,16 @@ _IGNORED_WORKSPACE_DIRS = {
     "dist",
     "build",
     "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    ".idea",
+    ".vscode",
+    ".tox",
+    ".eggs",
 }
+
+_MAX_TREE_WALK_FILES = 2000
 
 _PROMPT_FILE_RE = re.compile(
     r"(?<![A-Za-z0-9_.:/-])"
@@ -177,6 +192,10 @@ _PROMPT_FILE_RE = re.compile(
     r"Dockerfile|Makefile))"
     r"(?![A-Za-z0-9_.-])"
 )
+
+
+def _should_ignore_dir(dirname: str) -> bool:
+    return dirname in _IGNORED_WORKSPACE_DIRS or dirname.endswith(".egg-info")
 
 
 def _safe_read_workspace_file(abs_path: str, real_ws: str, max_chars: int) -> Optional[tuple[str, str]]:
@@ -208,7 +227,7 @@ def _find_unique_basename(real_ws: str, basename: str) -> Optional[str]:
     """Finds basename across workspace only if a single non-ignored file matches."""
     matches: List[str] = []
     for dirpath, dirnames, filenames in os.walk(real_ws):
-        dirnames[:] = [d for d in dirnames if d not in _IGNORED_WORKSPACE_DIRS]
+        dirnames[:] = sorted(d for d in dirnames if not _should_ignore_dir(d))
         if basename in filenames:
             matches.append(os.path.join(dirpath, basename))
             if len(matches) > 1:
@@ -216,17 +235,120 @@ def _find_unique_basename(real_ws: str, basename: str) -> Optional[str]:
     return matches[0] if len(matches) == 1 else None
 
 
+def collect_workspace_tree(
+    user_prompt: str = "",
+    workspace_root: Optional[str] = None,
+    project_name: Optional[str] = None,
+    max_files: Optional[int] = None,
+    max_chars: Optional[int] = None,
+) -> str:
+    """
+    Returns a compact, size-bounded directory-grouped snapshot of live files in the workspace
+    so Gemini always sees moved files/folders without bloating prompt size.
+    """
+    if not ZEROGRAVITY_INJECT_WORKSPACE_TREE:
+        return ""
+
+    ws_root = workspace_root or get_workspace_root()
+    if not os.path.isdir(ws_root):
+        return ""
+    real_ws = os.path.realpath(ws_root)
+
+    file_limit = max_files if max_files is not None else ZEROGRAVITY_MAX_TREE_FILES
+    char_limit = max_chars if max_chars is not None else ZEROGRAVITY_MAX_TREE_CHARS
+    if file_limit <= 0 or char_limit <= 0:
+        return ""
+
+    dir_files: Dict[str, List[str]] = {}
+    total_files = 0
+    for dirpath, dirnames, filenames in os.walk(real_ws):
+        dirnames[:] = sorted(d for d in dirnames if not _should_ignore_dir(d))
+        rel_dir = os.path.relpath(dirpath, real_ws).replace("\\", "/")
+        valid_names = sorted(f for f in filenames if f != ".gitkeep")
+        if not valid_names:
+            continue
+        remaining_walk = _MAX_TREE_WALK_FILES - total_files
+        if remaining_walk <= 0:
+            break
+        dir_files[rel_dir] = valid_names[:remaining_walk]
+        total_files += len(dir_files[rel_dir])
+        if total_files >= _MAX_TREE_WALK_FILES:
+            break
+
+    if total_files == 0:
+        return ""
+
+    prompt_lower = (user_prompt or "").lower()
+    prompt_tokens = set(re.findall(r"[a-z0-9._-]+", prompt_lower))
+    proj_lower = project_name.lower() if project_name else ""
+
+    def _dir_sort_key(rel_dir: str) -> tuple[int, str]:
+        if rel_dir != ".":
+            dir_lower = rel_dir.lower()
+            segs = [s for s in dir_lower.split("/") if s]
+            is_proj = bool(proj_lower and (dir_lower == proj_lower or dir_lower.startswith(f"{proj_lower}/")))
+            is_mentioned = dir_lower in prompt_lower or any(seg in prompt_tokens for seg in segs)
+            if is_proj or is_mentioned:
+                return (0, rel_dir)
+            return (2, rel_dir)
+        return (1, "")
+
+    ordered_dirs = sorted(dir_files.keys(), key=_dir_sort_key)
+
+    header = "Current Workspace Tree (live on disk — use these exact paths, never old/moved paths):"
+    trailer_reserve = 32
+    lines = [header]
+    current_chars = len(header)
+    shown_files = 0
+
+    for rel_dir in ordered_dirs:
+        if shown_files >= file_limit:
+            break
+        prefix = "(root): " if rel_dir == "." else f"{rel_dir}/: "
+        line = prefix
+        added_here = 0
+
+        for fname in dir_files[rel_dir]:
+            if shown_files >= file_limit:
+                break
+            sep = "" if added_here == 0 else ", "
+            candidate_line = line + sep + fname
+            if current_chars + 1 + len(candidate_line) + trailer_reserve > char_limit:
+                break
+            line = candidate_line
+            added_here += 1
+            shown_files += 1
+
+        if added_here == 0:
+            break
+        lines.append(line)
+        current_chars += 1 + len(line)
+        if added_here < len(dir_files[rel_dir]):
+            break
+
+    if shown_files == 0:
+        return ""
+
+    remaining = total_files - shown_files
+    if remaining > 0:
+        trailer = f"... (+{remaining} more files)"
+        if current_chars + 1 + len(trailer) <= char_limit:
+            lines.append(trailer)
+
+    return "\n".join(lines)
+
+
 def collect_workspace_file_context(
     user_prompt: str,
     workspace_root: Optional[str] = None,
     project_name: Optional[str] = None,
-    max_files: int = 6,
-    max_chars_per_file: int = 15000,
-    max_total_chars: int = 40000,
-) -> List[tuple[str, str]]:
+    max_files: Optional[int] = None,
+    max_chars_per_file: Optional[int] = None,
+    max_total_chars: Optional[int] = None,
+) -> List[tuple[str, str, Optional[str]]]:
     """
-    Finds existing files on disk referenced in user_prompt so Gemini edits the real
-    file contents rather than relying on stale conversation memory.
+    Finds existing files on disk referenced in user_prompt (including moved files via
+    unique-basename fallback) so Gemini edits real contents instead of stale memory.
     """
     if not ZEROGRAVITY_INJECT_WORKSPACE_FILES or not user_prompt:
         return []
@@ -235,6 +357,10 @@ def collect_workspace_file_context(
     if not os.path.isdir(ws_root):
         return []
     real_ws = os.path.realpath(ws_root)
+
+    file_cap = max_files if max_files is not None else ZEROGRAVITY_MAX_CONTEXT_FILES
+    per_file_cap = max_chars_per_file if max_chars_per_file is not None else ZEROGRAVITY_MAX_CHARS_PER_FILE
+    total_cap = max_total_chars if max_total_chars is not None else ZEROGRAVITY_MAX_CONTEXT_CHARS
 
     # Strip URLs before scanning so remote paths (e.g. https://host/app.js) aren't matched.
     scrubbed_prompt = re.sub(r"https?://\S+", " ", user_prompt)
@@ -252,18 +378,19 @@ def collect_workspace_file_context(
         seen_candidates.add(cand)
         candidates.append(cand)
 
-    collected: List[tuple[str, str]] = []
+    collected: List[tuple[str, str, Optional[str]]] = []
     seen_rel_paths = set()
     total_chars = 0
 
     for cand in candidates:
-        if len(collected) >= max_files or total_chars >= max_total_chars:
+        if len(collected) >= file_cap or total_chars >= total_cap:
             break
         ok, _ = validate_file_path(cand, workspace_root=real_ws)
         if not ok:
             continue
 
         resolved_abs: Optional[str] = None
+        moved_from: Optional[str] = None
         direct_candidate = os.path.join(real_ws, cand)
         if os.path.isfile(direct_candidate):
             resolved_abs = direct_candidate
@@ -272,13 +399,16 @@ def collect_workspace_file_context(
             if os.path.isfile(proj_candidate):
                 resolved_abs = proj_candidate
 
-        if resolved_abs is None and "/" not in cand:
-            resolved_abs = _find_unique_basename(real_ws, cand)
+        if resolved_abs is None:
+            basename = os.path.basename(cand)
+            resolved_abs = _find_unique_basename(real_ws, basename)
+            if resolved_abs and "/" in cand:
+                moved_from = cand
 
         if not resolved_abs:
             continue
 
-        read_res = _safe_read_workspace_file(resolved_abs, real_ws, max_chars_per_file)
+        read_res = _safe_read_workspace_file(resolved_abs, real_ws, per_file_cap)
         if not read_res:
             continue
         rel_path, content = read_res
@@ -286,25 +416,28 @@ def collect_workspace_file_context(
             continue
         if len(content.strip()) > 40 and content.strip() in user_prompt:
             continue
-        if total_chars + len(content) > max_total_chars and collected:
+        if total_chars + len(content) > total_cap and collected:
             break
 
         seen_rel_paths.add(rel_path)
-        collected.append((rel_path, content))
+        collected.append((rel_path, content, moved_from))
         total_chars += len(content)
 
     return collected
 
 
-def format_workspace_file_context(files: List[tuple[str, str]]) -> str:
+def format_workspace_file_context(files: List[tuple]) -> str:
     """Formats read-only workspace file contents without `File:` + fence markers."""
     if not files:
         return ""
     sections = [
         "Current Workspace Files on Disk (read-only context — edit these exact contents and preserve unmodified sections):"
     ]
-    for rel_path, content in files:
-        sections.append(f"--- BEGIN EXISTING FILE: {rel_path} ---\n{content}\n--- END EXISTING FILE: {rel_path} ---")
+    for entry in files:
+        rel_path, content = entry[0], entry[1]
+        moved_from = entry[2] if len(entry) > 2 else None
+        suffix = f" (moved from {moved_from})" if moved_from else ""
+        sections.append(f"--- BEGIN EXISTING FILE: {rel_path}{suffix} ---\n{content}\n--- END EXISTING FILE: {rel_path} ---")
     return "\n\n".join(sections)
 
 
@@ -341,12 +474,12 @@ async def route_generation(req: GenerationRequest):
     else:
         project_instruction = ""
 
-    existing_files_ctx = collect_workspace_file_context(
-        req.prompt,
-        project_name=ws_ctx.get("project_name") if auto_proj else None,
-    )
+    active_proj = ws_ctx.get("project_name") if auto_proj else None
+    tree_block = collect_workspace_tree(req.prompt, project_name=active_proj)
+    existing_files_ctx = collect_workspace_file_context(req.prompt, project_name=active_proj)
     context_block = format_workspace_file_context(existing_files_ctx)
-    prompt_context_section = f"\n\n{context_block}\n" if context_block else "\n"
+    injected_parts = [part for part in (tree_block, context_block) if part]
+    prompt_context_section = "\n\n" + "\n\n".join(injected_parts) + "\n" if injected_parts else "\n"
 
     formatted_prompt = f"""System: You are the Lead Systems Architect in an autonomous code generation pipeline.
 Your output, specifications, and code snippets are directly consumed and executed chunk-by-chunk by {consumer_desc}.
