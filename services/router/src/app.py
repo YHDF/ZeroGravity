@@ -183,17 +183,6 @@ _IGNORED_WORKSPACE_DIRS = {
 
 _MAX_TREE_WALK_FILES = 2000
 
-_PROMPT_FILE_RE = re.compile(
-    r"(?<![A-Za-z0-9_.:/-])"
-    r"((?:/workspace/|\./)?"
-    r"(?:[A-Za-z0-9_.-]+/)*"
-    r"(?:\.[A-Za-z0-9_.-]+|"
-    r"[A-Za-z0-9_.-]+\.(?:ya?ml|py|jsx?|tsx?|json|java|xml|gradle|groovy|md|txt|sh|bash|toml|ini|cfg|conf|properties|sql|html|css|env|example|local)|"
-    r"Dockerfile|Makefile))"
-    r"(?![A-Za-z0-9_.-])"
-)
-
-
 def _should_ignore_dir(dirname: str) -> bool:
     return dirname in _IGNORED_WORKSPACE_DIRS or dirname.endswith(".egg-info")
 
@@ -202,7 +191,8 @@ def _safe_read_workspace_file(abs_path: str, real_ws: str, max_chars: int) -> Op
     """Reads a text file strictly inside real_ws, skipping ignored/binary files."""
     try:
         real_target = os.path.realpath(abs_path)
-        if os.path.commonpath([real_ws, real_target]) != real_ws:
+        ws_prefix = real_ws if real_ws.endswith(os.sep) else real_ws + os.sep
+        if not real_target.startswith(ws_prefix):
             return None
         if not os.path.isfile(real_target):
             return None
@@ -223,16 +213,47 @@ def _safe_read_workspace_file(abs_path: str, real_ws: str, max_chars: int) -> Op
     return rel_path, text
 
 
-def _find_unique_basename(real_ws: str, basename: str) -> Optional[str]:
-    """Finds basename across workspace only if a single non-ignored file matches."""
-    matches: List[str] = []
+def _index_workspace_files(
+    workspace_root: Optional[str] = None,
+) -> Optional[tuple[str, Dict[str, str], Dict[str, List[str]], Dict[str, List[str]], Dict[str, List[str]], int]]:
+    """
+    Walks the workspace once to build an in-memory map of server-discovered files.
+    All filesystem reads use values produced by os.walk rather than user strings.
+    """
+    ws_root = workspace_root or get_workspace_root()
+    if not os.path.isdir(ws_root):
+        return None
+    real_ws = os.path.realpath(ws_root)
+
+    rel_to_abs: Dict[str, str] = {}
+    dir_files: Dict[str, List[str]] = {}
+    basename_to_rels: Dict[str, List[str]] = {}
+    stem_to_rels: Dict[str, List[str]] = {}
+    total_files = 0
+
     for dirpath, dirnames, filenames in os.walk(real_ws):
         dirnames[:] = sorted(d for d in dirnames if not _should_ignore_dir(d))
-        if basename in filenames:
-            matches.append(os.path.join(dirpath, basename))
-            if len(matches) > 1:
-                return None
-    return matches[0] if len(matches) == 1 else None
+        rel_dir = os.path.relpath(dirpath, real_ws).replace("\\", "/")
+        valid_names = sorted(f for f in filenames if f != ".gitkeep")
+        if not valid_names:
+            continue
+        remaining = _MAX_TREE_WALK_FILES - total_files
+        if remaining <= 0:
+            break
+        kept = valid_names[:remaining]
+        dir_files[rel_dir] = kept
+        for fname in kept:
+            rel_path = fname if rel_dir == "." else f"{rel_dir}/{fname}"
+            rel_to_abs[rel_path] = os.path.join(dirpath, fname)
+            basename_to_rels.setdefault(fname, []).append(rel_path)
+            stem, ext = os.path.splitext(fname)
+            if stem and ext:
+                stem_to_rels.setdefault(stem, []).append(rel_path)
+        total_files += len(kept)
+        if total_files >= _MAX_TREE_WALK_FILES:
+            break
+
+    return real_ws, rel_to_abs, dir_files, basename_to_rels, stem_to_rels, total_files
 
 
 def collect_workspace_tree(
@@ -241,6 +262,7 @@ def collect_workspace_tree(
     project_name: Optional[str] = None,
     max_files: Optional[int] = None,
     max_chars: Optional[int] = None,
+    file_index: Optional[tuple] = None,
 ) -> str:
     """
     Returns a compact, size-bounded directory-grouped snapshot of live files in the workspace
@@ -249,32 +271,15 @@ def collect_workspace_tree(
     if not ZEROGRAVITY_INJECT_WORKSPACE_TREE:
         return ""
 
-    ws_root = workspace_root or get_workspace_root()
-    if not os.path.isdir(ws_root):
-        return ""
-    real_ws = os.path.realpath(ws_root)
-
     file_limit = max_files if max_files is not None else ZEROGRAVITY_MAX_TREE_FILES
     char_limit = max_chars if max_chars is not None else ZEROGRAVITY_MAX_TREE_CHARS
     if file_limit <= 0 or char_limit <= 0:
         return ""
 
-    dir_files: Dict[str, List[str]] = {}
-    total_files = 0
-    for dirpath, dirnames, filenames in os.walk(real_ws):
-        dirnames[:] = sorted(d for d in dirnames if not _should_ignore_dir(d))
-        rel_dir = os.path.relpath(dirpath, real_ws).replace("\\", "/")
-        valid_names = sorted(f for f in filenames if f != ".gitkeep")
-        if not valid_names:
-            continue
-        remaining_walk = _MAX_TREE_WALK_FILES - total_files
-        if remaining_walk <= 0:
-            break
-        dir_files[rel_dir] = valid_names[:remaining_walk]
-        total_files += len(dir_files[rel_dir])
-        if total_files >= _MAX_TREE_WALK_FILES:
-            break
-
+    index = file_index if file_index is not None else _index_workspace_files(workspace_root)
+    if index is None:
+        return ""
+    _, _, dir_files, _, _, total_files = index
     if total_files == 0:
         return ""
 
@@ -345,38 +350,43 @@ def collect_workspace_file_context(
     max_files: Optional[int] = None,
     max_chars_per_file: Optional[int] = None,
     max_total_chars: Optional[int] = None,
+    file_index: Optional[tuple] = None,
 ) -> List[tuple[str, str, Optional[str]]]:
     """
-    Finds existing files on disk referenced in user_prompt (including moved files via
-    unique-basename fallback) so Gemini edits real contents instead of stale memory.
+    Finds existing files on disk referenced in user_prompt (exact path, project-relative,
+    moved-file unique basename, or unique class/module stem) without passing user input
+    to filesystem path construction.
     """
     if not ZEROGRAVITY_INJECT_WORKSPACE_FILES or not user_prompt:
         return []
 
-    ws_root = workspace_root or get_workspace_root()
-    if not os.path.isdir(ws_root):
+    index = file_index if file_index is not None else _index_workspace_files(workspace_root)
+    if index is None:
         return []
-    real_ws = os.path.realpath(ws_root)
+    real_ws, rel_to_abs, _, basename_to_rels, stem_to_rels, total_files = index
+    if total_files == 0:
+        return []
 
     file_cap = max_files if max_files is not None else ZEROGRAVITY_MAX_CONTEXT_FILES
     per_file_cap = max_chars_per_file if max_chars_per_file is not None else ZEROGRAVITY_MAX_CHARS_PER_FILE
     total_cap = max_total_chars if max_total_chars is not None else ZEROGRAVITY_MAX_CONTEXT_CHARS
 
-    # Strip URLs before scanning so remote paths (e.g. https://host/app.js) aren't matched.
+    # Linear O(n) tokenization after stripping URLs so remote URLs aren't treated as file paths.
     scrubbed_prompt = re.sub(r"https?://\S+", " ", user_prompt)
     candidates: List[str] = []
     seen_candidates = set()
-    for match in _PROMPT_FILE_RE.finditer(scrubbed_prompt):
-        cand = match.group(1).strip().strip("`'\".,:;()[]")
+    for raw_tok in re.findall(r"[A-Za-z0-9_./\\-]+", scrubbed_prompt):
+        cand = raw_tok.replace("\\", "/").strip("`'\".,:;()[]")
         if cand.startswith("/workspace/"):
             cand = cand[len("/workspace/"):]
         elif cand.startswith("./"):
             cand = cand[2:]
         cand = cand.lstrip("/")
-        if not cand or cand in seen_candidates:
+        if not cand or ".." in cand.split("/") or ":" in cand:
             continue
-        seen_candidates.add(cand)
-        candidates.append(cand)
+        if cand not in seen_candidates:
+            seen_candidates.add(cand)
+            candidates.append(cand)
 
     collected: List[tuple[str, str, Optional[str]]] = []
     seen_rel_paths = set()
@@ -389,31 +399,37 @@ def collect_workspace_file_context(
         if not ok:
             continue
 
-        resolved_abs: Optional[str] = None
+        target_rel: Optional[str] = None
         moved_from: Optional[str] = None
-        direct_candidate = os.path.join(real_ws, cand)
-        if os.path.isfile(direct_candidate):
-            resolved_abs = direct_candidate
-        elif project_name:
-            proj_candidate = os.path.join(real_ws, project_name, cand)
-            if os.path.isfile(proj_candidate):
-                resolved_abs = proj_candidate
 
-        if resolved_abs is None:
-            basename = os.path.basename(cand)
-            resolved_abs = _find_unique_basename(real_ws, basename)
-            if resolved_abs and "/" in cand:
-                moved_from = cand
+        if cand in rel_to_abs:
+            target_rel = cand
+        elif project_name and f"{project_name}/{cand}" in rel_to_abs:
+            target_rel = f"{project_name}/{cand}"
+        else:
+            basename = cand.rsplit("/", 1)[-1]
+            base_matches = basename_to_rels.get(basename, [])
+            if len(base_matches) == 1:
+                target_rel = base_matches[0]
+                if "/" in cand:
+                    moved_from = cand
+            elif (
+                "/" not in cand
+                and "." not in cand
+                and len(cand) >= 4
+                and (any(c.isupper() for c in cand) or "_" in cand)
+            ):
+                stem_matches = stem_to_rels.get(cand, [])
+                if len(stem_matches) == 1:
+                    target_rel = stem_matches[0]
 
-        if not resolved_abs:
+        if not target_rel or target_rel in seen_rel_paths:
             continue
 
-        read_res = _safe_read_workspace_file(resolved_abs, real_ws, per_file_cap)
+        read_res = _safe_read_workspace_file(rel_to_abs[target_rel], real_ws, per_file_cap)
         if not read_res:
             continue
         rel_path, content = read_res
-        if rel_path in seen_rel_paths:
-            continue
         if len(content.strip()) > 40 and content.strip() in user_prompt:
             continue
         if total_chars + len(content) > total_cap and collected:
@@ -475,8 +491,9 @@ async def route_generation(req: GenerationRequest):
         project_instruction = ""
 
     active_proj = ws_ctx.get("project_name") if auto_proj else None
-    tree_block = collect_workspace_tree(req.prompt, project_name=active_proj)
-    existing_files_ctx = collect_workspace_file_context(req.prompt, project_name=active_proj)
+    ws_index = _index_workspace_files()
+    tree_block = collect_workspace_tree(req.prompt, project_name=active_proj, file_index=ws_index)
+    existing_files_ctx = collect_workspace_file_context(req.prompt, project_name=active_proj, file_index=ws_index)
     context_block = format_workspace_file_context(existing_files_ctx)
     injected_parts = [part for part in (tree_block, context_block) if part]
     prompt_context_section = "\n\n" + "\n\n".join(injected_parts) + "\n" if injected_parts else "\n"

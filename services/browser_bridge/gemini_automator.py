@@ -490,8 +490,8 @@ class GeminiAutomator:
                 }""",
                 visible,
             )
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"Manual-submit banner toggle skipped: {e}")
 
     async def send_prompt(
         self,
@@ -551,8 +551,8 @@ class GeminiAutomator:
             if use_manual_submit:
                 try:
                     await self.page.bring_to_front()
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.debug(f"bring_to_front failed: {e}")
 
             input_elem = self.page.locator(input_selector).first
             await input_elem.click(force=True, timeout=5000)
@@ -623,8 +623,8 @@ class GeminiAutomator:
                                 await btn.click(timeout=3000)
                                 logger.info(f"Enter did not submit; clicked send button: {btn_sel}")
                                 break
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            logger.debug(f"Send button fallback click failed for {btn_sel}: {e}")
 
                 # 5. Wait for stream to start and confirm Gemini registered the submission
                 start_time = asyncio.get_event_loop().time()

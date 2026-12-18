@@ -331,8 +331,11 @@ public class TaskControllerTest {
 """
         res = extract_and_validate_code(raw_gradle)
         self.assertTrue(res.get("valid"))
-        paths = [f["path"] for f in res["files_to_write"]]
+        files_map = {f["path"]: f["content"] for f in res["files_to_write"]}
+        paths = list(files_map.keys())
         self.assertIn("build.gradle", paths)
+        self.assertIn("plugins {", files_map["build.gradle"])
+        self.assertIn("id 'org.springframework.boot' version '3.2.0'", files_map["build.gradle"])
         self.assertIn("src/main/java/com/example/taskmanager/controller/TaskController.java", paths)
         self.assertIn("src/main/java/com/example/taskmanager/repository/TaskRepository.java", paths)
         self.assertIn("src/test/java/com/example/taskmanager/controller/TaskControllerTest.java", paths)

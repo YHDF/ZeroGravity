@@ -314,6 +314,38 @@ class TestRouterApi(unittest.TestCase):
         self.assertIn("dir_a/: dup.yml", sent_prompt)
         self.assertIn("dir_b/: dup.yml", sent_prompt)
 
+    def test_class_stem_references_inject_unique_source_files(self):
+        java_svc_dir = os.path.join(_TMP_WORKSPACE, "src", "main", "java", "com", "boulanger", "reach5export", "service")
+        os.makedirs(java_svc_dir, exist_ok=True)
+        with open(os.path.join(java_svc_dir, "Reach5ExportService.java"), "w", encoding="utf-8") as fh:
+            fh.write("public class Reach5ExportService { /* BDFService.sendMultipartFile */ }\n")
+        with open(os.path.join(java_svc_dir, "ExportReport.java"), "w", encoding="utf-8") as fh:
+            fh.write("public record ExportReport(String streamName, String jobId) {}\n")
+
+        # Ambiguous stem across two folders must not be injected implicitly
+        for sub in ("pkg_one", "pkg_two"):
+            d = os.path.join(_TMP_WORKSPACE, sub)
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "SharedHelper.java"), "w", encoding="utf-8") as fh:
+                fh.write(f"// {sub}\n")
+
+        _FakeAsyncClient.reply = "File: src/main/java/com/boulanger/reach5export/service/ExportReport.java\n```java\npublic record ExportReport(String jobId) {}\n```\n"
+        res = self.client.post(
+            "/generate",
+            json={"prompt": "Dans `Reach5ExportService` et `ExportReport`, retire streamName (java, Helper, SharedHelper)."},
+        )
+        self.assertEqual(res.status_code, 200)
+        sent_prompt = _FakeAsyncClient.calls[0]["json"]["prompt"]
+        self.assertIn(
+            "--- BEGIN EXISTING FILE: src/main/java/com/boulanger/reach5export/service/Reach5ExportService.java ---",
+            sent_prompt,
+        )
+        self.assertIn(
+            "--- BEGIN EXISTING FILE: src/main/java/com/boulanger/reach5export/service/ExportReport.java ---",
+            sent_prompt,
+        )
+        self.assertNotIn("SharedHelper.java ---", sent_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
