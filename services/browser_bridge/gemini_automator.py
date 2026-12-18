@@ -361,10 +361,31 @@ class GeminiAutomator:
                                 hiddenEls.push([el, el.style.display]);
                                 el.style.display = 'none';
                             });
+                            const replacedTargets = new Set();
+                            const shortLangRe = /^[a-z0-9_+#.-]{1,20}$/i;
                             root.querySelectorAll('pre').forEach(pre => {
-                                const codeEl = pre.querySelector('code');
+                                const codeBlock = pre.closest('code-block');
+                                const targetEl = codeBlock || pre;
+                                if (replacedTargets.has(targetEl)) return;
+                                replacedTargets.add(targetEl);
+
+                                let bestPre = pre;
+                                if (codeBlock) {
+                                    const pres = Array.from(codeBlock.querySelectorAll('pre'));
+                                    for (const candidatePre of pres) {
+                                        const candCode = candidatePre.querySelector('code');
+                                        const bestCode = bestPre.querySelector('code');
+                                        const candText = (candCode ? candCode.textContent : candidatePre.textContent) || '';
+                                        const bestText = (bestCode ? bestCode.textContent : bestPre.textContent) || '';
+                                        if ((candCode && !bestCode) || candText.length > bestText.length) {
+                                            bestPre = candidatePre;
+                                        }
+                                    }
+                                }
+
+                                const codeEl = bestPre.querySelector('code');
                                 let lang = '';
-                                const block = pre.closest('code-block') || pre.parentElement;
+                                const block = codeBlock || bestPre.parentElement;
                                 if (block) {
                                     const dec = block.querySelector('.code-block-decoration span, .code-block-decoration');
                                     if (dec && dec.textContent) {
@@ -375,7 +396,16 @@ class GeminiAutomator:
                                     const m = codeEl.className.match(/language-([a-zA-Z0-9_-]+)/);
                                     if (m) lang = m[1].toLowerCase();
                                 }
-                                const codeText = ((codeEl ? codeEl.textContent : pre.textContent) || '').replace(/^\r?\n+/, '').replace(/\s+$/, '');
+                                if (!lang && block) {
+                                    const hdrSpan = block.querySelector('.code-block-header span, [class*="code-block"] [class*="header"] span');
+                                    if (hdrSpan && hdrSpan.textContent) {
+                                        const tok = hdrSpan.textContent.trim().split(/[\s,;:/]+/)[0].replace(/[^a-z0-9_+#-]/gi, '').toLowerCase();
+                                        if (shortLangRe.test(tok)) {
+                                            lang = tok;
+                                        }
+                                    }
+                                }
+                                const codeText = ((codeEl ? codeEl.textContent : bestPre.textContent) || '').replace(/^\r?\n+/, '').replace(/\s+$/, '');
                                 let fence = '```';
                                 while (codeText.includes(fence)) {
                                     fence += '`';
@@ -383,9 +413,9 @@ class GeminiAutomator:
                                 const fenceEl = document.createElement('div');
                                 fenceEl.style.whiteSpace = 'pre';
                                 fenceEl.textContent = '\n' + fence + lang + '\n' + codeText + '\n' + fence + '\n';
-                                pre.parentNode.insertBefore(fenceEl, pre);
-                                hiddenEls.push([pre, pre.style.display]);
-                                pre.style.display = 'none';
+                                targetEl.parentNode.insertBefore(fenceEl, targetEl);
+                                hiddenEls.push([targetEl, targetEl.style.display]);
+                                targetEl.style.display = 'none';
                                 tempNodes.push(fenceEl);
                             });
                             return (root.innerText || '').trim();

@@ -704,6 +704,81 @@ flows:
         self.assertEqual(invalid_res.get("files_to_write"), [])
         self.assertIn("YAML SyntaxError", invalid_res.get("validation_notes", ""))
 
+    def test_yaml_file_key_inside_code_block_not_treated_as_file_header(self):
+        clean_gitlab_sops = """File: .gitlab-ci.yml
+```yaml
+include:
+  - project: udb/applications/platodin/libraries/gitlab-ci/platodin-pipelines
+    file: pipelines/helm/helm-platodin-app.gitlab-ci.yml
+```
+
+File: .sops.yaml
+```yaml
+creation_rules:
+  # Remplacer <version>
+  - path_regex: ^java/secret\\.yml$
+    azure_keyvault: https://kv-blg-infracelu-weu-shr.vault.azure.net/keys/sops-reachfiveintegration-configurations/<version>
+```
+"""
+        res_clean = extract_and_validate_code(clean_gitlab_sops)
+        self.assertTrue(res_clean.get("valid"), res_clean.get("validation_notes"))
+        files_clean = {f["path"]: f["content"] for f in res_clean["files_to_write"]}
+        self.assertEqual(sorted(files_clean.keys()), [".gitlab-ci.yml", ".sops.yaml"])
+        self.assertNotIn("pipelines/helm/helm-platodin-app.gitlab-ci.yml", files_clean)
+        self.assertEqual(
+            yaml.safe_load(files_clean[".gitlab-ci.yml"]),
+            {
+                "include": [
+                    {
+                        "project": "udb/applications/platodin/libraries/gitlab-ci/platodin-pipelines",
+                        "file": "pipelines/helm/helm-platodin-app.gitlab-ci.yml",
+                    }
+                ]
+            },
+        )
+        self.assertEqual(
+            yaml.safe_load(files_clean[".sops.yaml"])["creation_rules"][0]["path_regex"],
+            "^java/secret\\.yml$",
+        )
+
+        # Also guard against scraped YAML tree-viewer noise appearing before the fenced block
+        dirty_with_tree = """File: .gitlab-ci.yml
+
+YAML
+include
+:
+0
+:
+project
+:
+udb/applications/platodin/libraries/gitlab-ci/platodin-pipelines
+file
+:
+pipelines/helm/helm-platodin-app.gitlab-ci.yml
+```yaml
+include:
+  - project: udb/applications/platodin/libraries/gitlab-ci/platodin-pipelines
+    file: pipelines/helm/helm-platodin-app.gitlab-ci.yml
+```
+
+File: .sops.yaml
+
+YAML
+creation_rules
+:
+```yaml
+creation_rules:
+  - path_regex: ^java/secret\\.yml$
+    azure_keyvault: https://kv-blg-infracelu-weu-shr.vault.azure.net/keys/sops-reachfiveintegration-configurations/<version>
+```
+"""
+        res_dirty = extract_and_validate_code(dirty_with_tree)
+        self.assertTrue(res_dirty.get("valid"), res_dirty.get("validation_notes"))
+        files_dirty = {f["path"]: f["content"] for f in res_dirty["files_to_write"]}
+        self.assertEqual(sorted(files_dirty.keys()), [".gitlab-ci.yml", ".sops.yaml"])
+        self.assertIn("project:", files_dirty[".gitlab-ci.yml"])
+        self.assertIn("creation_rules:", files_dirty[".sops.yaml"])
+
 
 if __name__ == "__main__":
     unittest.main()

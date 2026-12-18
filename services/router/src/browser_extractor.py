@@ -668,10 +668,27 @@ _FILE_HEADER_LINE_RE = re.compile(
 )
 
 
+def _fence_backtick_len(stripped_line: str) -> tuple[int, str]:
+    """If stripped_line opens/closes a backtick fence (3+), returns (backtick_count, info_string)."""
+    if not stripped_line.startswith("```"):
+        return 0, ""
+    count = 0
+    for ch in stripped_line:
+        if ch == "`":
+            count += 1
+        else:
+            break
+    if count < 3:
+        return 0, ""
+    return count, stripped_line[count:].strip()
+
+
 def _find_valid_file_headers(text: str) -> List[tuple[str, int, int]]:
     """
     Finds top-level `File: <path>` section headers followed by a fenced code block
     or known language label line using linear line-by-line scanning.
+    Lines inside fenced code blocks are ignored so YAML/config keys like `file: ...`
+    never masquerade as file section headers.
     """
     lines = text.splitlines(keepends=True)
     offsets: List[int] = []
@@ -681,8 +698,27 @@ def _find_valid_file_headers(text: str) -> List[tuple[str, int, int]]:
         pos += len(ln)
 
     valid_headers: List[tuple[str, int, int]] = []
+    in_fence_len = 0
     for idx, raw_ln in enumerate(lines):
         line_no_nl = raw_ln.rstrip("\r\n")
+        stripped_ln = line_no_nl.strip()
+        bt_len, info = _fence_backtick_len(stripped_ln)
+
+        if in_fence_len > 0:
+            if bt_len >= in_fence_len and info == "":
+                in_fence_len = 0
+            continue
+
+        if bt_len >= 3:
+            # Enter fence only if a matching closing fence exists later in the text
+            has_close = any(
+                (c_len >= bt_len and c_info == "")
+                for c_len, c_info in (_fence_backtick_len(ln.strip()) for ln in lines[idx + 1:])
+            )
+            if has_close:
+                in_fence_len = bt_len
+                continue
+
         m = _FILE_HEADER_LINE_RE.match(line_no_nl)
         if not m:
             continue
